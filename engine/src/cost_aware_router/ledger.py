@@ -19,7 +19,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from .budget import (
     BudgetDecision,
@@ -29,8 +29,13 @@ from .budget import (
     validate_reservation_request,
 )
 from .models import (
+    AGENT_ROLES,
+    BUDGET_MODES,
     CONTRIBUTION_TYPES,
+    EXECUTION_MODES,
     OUTCOME_STATUSES,
+    RISK_LEVELS,
+    TASK_CLASSES,
     VERIFICATION_TYPES,
     BudgetSnapshot,
     EvidenceItem,
@@ -56,6 +61,8 @@ EXPERIENCE_ERROR_KINDS = (
     "protocol_violation",
     "quality_failure",
     "provider_error",
+    "empty_output",
+    "invalid_output",
     "other",
 )
 EXPERIENCE_CONTEXT_BUCKETS = ("small", "medium", "large", "xlarge")
@@ -63,6 +70,81 @@ EXPERIENCE_CONTEXT_BUCKETS = ("small", "medium", "large", "xlarge")
 def provider_for_model_id(model_id: str) -> str:
     prefix, separator, _ = model_id.partition("/")
     return prefix if separator and prefix else "unknown"
+
+
+def resolve_model_identity(
+    model_id: str,
+    known_ids: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """Resolve a model ID against an explicit candidate inventory without silent merging.
+
+    - Exact match in ``known_ids`` -> ``match_status='exact'``.
+    - Bare name (no ``/``) matching **exactly one** ``provider/<name>`` entry ->
+      ``match_status='unique_alias'`` (preserves ``raw_id`` and resolved ``provider``).
+    - Bare name matching multiple providers -> ``match_status='ambiguous'`` (never collapsed).
+    - Otherwise -> ``match_status='unmapped'``.
+    """
+    raw = str(model_id or "").strip()
+    provider = provider_for_model_id(raw)
+    if not known_ids:
+        return {
+            "raw_id": raw,
+            "canonical_id": raw,
+            "provider": provider,
+            "match_status": "exact" if "/" in raw else "unmapped",
+            "candidates": [],
+        }
+    known_list = sorted({str(m).strip() for m in known_ids if isinstance(m, str) and m.strip()})
+    known_set = set(known_list)
+    if raw in known_set:
+        return {
+            "raw_id": raw,
+            "canonical_id": raw,
+            "provider": provider,
+            "match_status": "exact",
+            "candidates": [raw],
+        }
+    if "/" not in raw and raw:
+        suffix_matches = [k for k in known_list if k.partition("/")[2] == raw and "/" in k]
+        if len(suffix_matches) == 1:
+            target = suffix_matches[0]
+            return {
+                "raw_id": raw,
+                "canonical_id": target,
+                "provider": provider_for_model_id(target),
+                "match_status": "unique_alias",
+                "candidates": suffix_matches,
+            }
+        if len(suffix_matches) > 1:
+            return {
+                "raw_id": raw,
+                "canonical_id": None,
+                "provider": provider,
+                "match_status": "ambiguous",
+                "candidates": suffix_matches,
+            }
+    return {
+        "raw_id": raw,
+        "canonical_id": None,
+        "provider": provider,
+        "match_status": "unmapped",
+        "candidates": [],
+    }
+
+
+def _parse_iso_utc_strict(value: Any, field_name: str) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty ISO-8601 timestamp string")
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} is not a valid ISO-8601 timestamp: {value!r}") from exc
+    if dt.tzinfo is None:
+        raise ValueError(f"{field_name} must include timezone info (e.g. 'Z' or '+00:00')")
+    return dt.astimezone(timezone.utc)
 
 
 
@@ -1778,7 +1860,7 @@ class Ledger:
         row = self._conn.execute(
             """
             SELECT event_type, payload_json FROM audit_events
-            WHERE event_type IN ('policy_activated', 'policy_rolled_back')
+            WHERE event_type IN ('policy_activated', 'policy_rolled_back', 'policy_pricing_updated')
             ORDER BY id DESC LIMIT 1
             """
         ).fetchone()
@@ -2915,6 +2997,7 @@ class Ledger:
             "by_verification": [],
             "by_assignment": [],
             "by_model_timing": [],
+            "by_model_delivery": [],
         }
 
     def summarize_experiences(self) -> Dict[str, Any]:
@@ -2922,6 +3005,7 @@ class Ledger:
 
         `by_model_timing` adds per-model duration and timeout statistics; models without any
         timed observation report `duration_ms` as None.
+        `by_model_delivery` adds per-model empty/invalid output delivery counters.
         """
 
         if not self._conn.execute(
@@ -2944,6 +3028,7 @@ class Ledger:
             self._conn.execute("SELECT COUNT(*) AS cnt FROM experiences").fetchone()["cnt"]
         )
         timing = self._experience_timing_by_model()
+        delivery = self._experience_delivery_by_model()
         return {
             "total": total,
             "by_assignment": [dict(row) for row in assignments],
@@ -2952,6 +3037,7 @@ class Ledger:
             "by_role": _group("role"),
             "by_verification": _group("verification"),
             "by_model_timing": timing,
+            "by_model_delivery": delivery,
         }
 
     def _experience_timing_by_model(self) -> List[Dict[str, Any]]:
@@ -2996,6 +3082,807 @@ class Ledger:
             }
             for r in rows
         ]
+
+    def _experience_delivery_by_model(self) -> List[Dict[str, Any]]:
+        """Per-model empty/invalid output delivery counters; empty when unsupported."""
+        if not self._experience_observations_table_exists():
+            return []
+        if self.inspect_schema_compatibility()["tables"]["experiences"]["status"] != "compatible":
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT e.model_id,
+                   COUNT(*) AS count,
+                   COUNT(o.event_id) AS observation_count,
+                   SUM(CASE WHEN o.error_kind = 'empty_output' THEN 1 ELSE 0 END) AS empty_output_count,
+                   SUM(CASE WHEN o.error_kind = 'invalid_output' THEN 1 ELSE 0 END) AS invalid_output_count
+            FROM experiences e
+            LEFT JOIN experience_observations o ON o.event_id = e.event_id
+            GROUP BY e.model_id
+            ORDER BY e.model_id ASC
+            """
+        ).fetchall()
+        results: List[Dict[str, Any]] = []
+        for r in rows:
+            count = int(r["count"])
+            obs_count = int(r["observation_count"])
+            empty_cnt = int(r["empty_output_count"])
+            invalid_cnt = int(r["invalid_output_count"])
+            issue_cnt = empty_cnt + invalid_cnt
+            results.append(
+                {
+                    "model_id": r["model_id"],
+                    "provider": provider_for_model_id(str(r["model_id"])),
+                    "count": count,
+                    "observation_count": obs_count,
+                    "observation_coverage": round(obs_count / count, 4) if count > 0 else 0.0,
+                    "empty_output_count": empty_cnt,
+                    "invalid_output_count": invalid_cnt,
+                    "delivery_issue_count": issue_cnt,
+                    # Denominator is observed rows only so unobserved legacy rows do not dilute the rate.
+                    "delivery_issue_rate": round(issue_cnt / obs_count, 4) if obs_count > 0 else None,
+                    "delivery_issue_rate_all": round(issue_cnt / count, 4) if count > 0 else None,
+                }
+            )
+        return results
+
+    def record_sample(
+        self,
+        *,
+        task: Dict[str, Any],
+        attempts: Optional[Sequence[Dict[str, Any]]] = None,
+        outcome: Optional[Dict[str, Any]] = None,
+        attributions: Optional[Sequence[Dict[str, Any]]] = None,
+        policy_version: str = "v1",
+        system_mode: str = "observe",
+    ) -> Dict[str, Any]:
+        """Atomically record a structured work item, its call attempts, outcome, and gated attributions.
+
+        Design invariants:
+        - Each retry / failed attempt is recorded as its own ``calls`` row so failures like
+          ``empty_output``, ``invalid_output``, and ``timeout`` are never erased by a later pass.
+        - Formal ``attributions`` are strictly gated: only rows under ``deterministic`` or ``human``
+          verification with a non-empty ``evidence_ref``, a concrete ``model_id != 'unknown'``,
+          and a non-``unknown`` ``contribution`` are inserted. Others are skipped with explicit reasons.
+        - Reliable timing discipline: ``latency_ms`` requires ``duration_source`` in
+          ``('end_to_end', 'host', 'manual')`` and rejects ``is_batch_shared=True``.
+        - Never promotes lightweight ``experiences`` rows into ``attributions``.
+        """
+        if not isinstance(task, dict):
+            raise ValueError("task must be an object")
+        task_id = str(task.get("task_id") or "").strip()
+        if not task_id:
+            raise ValueError("task.task_id is required")
+        task_class = str(task.get("task_class") or "").strip()
+        if task_class not in TASK_CLASSES:
+            raise ValueError(f"task.task_class must be one of {TASK_CLASSES}")
+        risk_level = str(task.get("risk_level") or "low").strip()
+        if risk_level not in RISK_LEVELS:
+            raise ValueError(f"task.risk_level must be one of {RISK_LEVELS}")
+        reversible = bool(task.get("reversible", True))
+        mode = str(task.get("mode") or "auto").strip()
+        if mode not in EXECUTION_MODES:
+            raise ValueError(f"task.mode must be one of {EXECUTION_MODES}")
+        budget_mode = str(task.get("budget_mode") or "observe").strip()
+        if budget_mode not in BUDGET_MODES:
+            raise ValueError(f"task.budget_mode must be one of {BUDGET_MODES}")
+        max_calls = int(task.get("max_calls", max(10, len(attempts or ()))))
+        if max_calls < 1:
+            raise ValueError("task.max_calls must be >= 1")
+        summary = str(task.get("summary") or "")
+        assert_no_secret(summary, "task.summary")
+        raw_meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+        metadata = dict(raw_meta)
+        metadata.setdefault("sampling_source", "car_sample_record")
+        assert_no_secret_in_value(metadata, "task.metadata")
+        candidate_models = task.get("candidate_models")
+        if candidate_models is not None and not isinstance(candidate_models, list):
+            raise ValueError("task.candidate_models must be a list of model IDs")
+
+        attempts_list = list(attempts or ())
+        attrs_list = list(attributions or ())
+        if outcome is not None and not isinstance(outcome, dict):
+            raise ValueError("outcome must be an object")
+
+        # Validate attempts before touching DB
+        prepared_attempts: List[Dict[str, Any]] = []
+        for idx, att in enumerate(attempts_list):
+            if not isinstance(att, dict):
+                raise ValueError(f"attempts[{idx}] must be an object")
+            call_id = str(att.get("call_id") or "").strip()
+            if not call_id:
+                raise ValueError(f"attempts[{idx}].call_id is required")
+            role = str(att.get("role") or "").strip()
+            if role not in AGENT_ROLES:
+                raise ValueError(f"attempts[{idx}].role must be one of {AGENT_ROLES}")
+            phase = str(att.get("phase") or "execution").strip() or "execution"
+            model_id = str(att.get("model_id") or "unknown").strip()
+            if not is_valid_experience_model_id(model_id):
+                raise ValueError(f"attempts[{idx}].model_id is invalid: {model_id!r}")
+            allowed_statuses = (
+                "completed",
+                "failed",
+                "timeout",
+                "skipped",
+                "unknown",
+                "error",
+                "rejected_before_send",
+                "failed_unbilled_confirmed",
+            )
+            status = str(att.get("status") or "").strip()
+            if status not in allowed_statuses:
+                raise ValueError(f"attempts[{idx}].status must be one of {allowed_statuses}")
+            error_kind = att.get("error_kind")
+            if error_kind is not None:
+                error_kind = str(error_kind).strip()
+                if error_kind not in EXPERIENCE_ERROR_KINDS:
+                    raise ValueError(f"attempts[{idx}].error_kind must be one of {EXPERIENCE_ERROR_KINDS}")
+            is_batch_shared = bool(att.get("is_batch_shared", False))
+            latency_ms = att.get("latency_ms")
+            started_at = att.get("started_at")
+            ended_at = att.get("ended_at")
+            duration_source = att.get("duration_source")
+            derived_ms: Optional[int] = None
+            if started_at is not None or ended_at is not None:
+                if started_at is None or ended_at is None:
+                    raise ValueError(f"attempts[{idx}] requires both started_at and ended_at")
+                dt_start = _parse_iso_utc_strict(started_at, f"attempts[{idx}].started_at")
+                dt_end = _parse_iso_utc_strict(ended_at, f"attempts[{idx}].ended_at")
+                if dt_end < dt_start:
+                    raise ValueError(f"attempts[{idx}].ended_at must not precede started_at")
+                derived_ms = int(round((dt_end - dt_start).total_seconds() * 1000.0))
+            if latency_ms is None and derived_ms is not None:
+                latency_ms = derived_ms
+            if latency_ms is not None:
+                if is_batch_shared:
+                    raise ValueError(
+                        f"attempts[{idx}] cannot assign shared batch latency to an individual model"
+                    )
+                if isinstance(latency_ms, bool) or not isinstance(latency_ms, int) or latency_ms < 0:
+                    raise ValueError(f"attempts[{idx}].latency_ms must be a non-negative integer")
+                if derived_ms is not None and abs(latency_ms - derived_ms) > 1000:
+                    raise ValueError(
+                        f"attempts[{idx}].latency_ms ({latency_ms}) disagrees with "
+                        f"started_at/ended_at ({derived_ms}ms) by more than 1000ms"
+                    )
+                if duration_source not in EXPERIENCE_DURATION_SOURCES:
+                    raise ValueError(
+                        f"attempts[{idx}].duration_source is required when latency_ms is provided "
+                        f"(one of {EXPERIENCE_DURATION_SOURCES})"
+                    )
+            elif duration_source is not None:
+                raise ValueError(f"attempts[{idx}].duration_source requires latency_ms or started_at/ended_at")
+
+            notes_raw = str(att.get("notes") or "")
+            assert_no_secret(notes_raw, f"attempts[{idx}].notes")
+            if duration_source is not None:
+                tag = f"duration_source={duration_source}"
+                notes = f"{notes_raw}; {tag}".strip("; ") if tag not in notes_raw else notes_raw
+            else:
+                notes = notes_raw
+
+            protocol_valid = att.get("protocol_valid")
+            if protocol_valid is not None and not isinstance(protocol_valid, bool):
+                raise ValueError(f"attempts[{idx}].protocol_valid must be a boolean or null")
+
+            cost_usd = att.get("cost_usd")
+            if cost_usd is not None and not _is_non_negative_number(cost_usd):
+                raise ValueError(f"attempts[{idx}].cost_usd must be a non-negative finite number")
+
+            prepared_attempts.append(
+                {
+                    "call_id": call_id,
+                    "idempotency_key": str(att.get("idempotency_key") or f"sample:{task_id}:{call_id}"),
+                    "role": role,
+                    "phase": phase,
+                    "model_id": model_id,
+                    "status": status,
+                    "latency_ms": latency_ms,
+                    "duration_source": duration_source,
+                    "error_kind": error_kind,
+                    "protocol_valid": protocol_valid,
+                    "cost_usd": float(cost_usd) if cost_usd is not None else None,
+                    "cost_is_estimated": bool(att.get("cost_is_estimated", False)),
+                    "input_tokens": att.get("input_tokens"),
+                    "output_tokens": att.get("output_tokens"),
+                    "reasoning_tokens": att.get("reasoning_tokens"),
+                    "cached_tokens": att.get("cached_tokens"),
+                    "notes": notes,
+                }
+            )
+
+        # Validate outcome
+        outcome_status: Optional[str] = None
+        outcome_vtype = "none"
+        outcome_summary = ""
+        if outcome is not None:
+            outcome_status = str(outcome.get("status") or "").strip()
+            if outcome_status not in OUTCOME_STATUSES:
+                raise ValueError(f"outcome.status must be one of {OUTCOME_STATUSES}")
+            outcome_vtype = str(outcome.get("verification_type") or "none").strip()
+            if outcome_vtype not in VERIFICATION_TYPES:
+                raise ValueError(f"outcome.verification_type must be one of {VERIFICATION_TYPES}")
+            for bfield in ("first_pass_success", "rework_required", "positive_correction", "negative_flip"):
+                bval = outcome.get(bfield)
+                if bval is not None and not isinstance(bval, bool):
+                    raise ValueError(f"outcome.{bfield} must be a boolean or null")
+            if outcome.get("protocol_violation") is not None and not isinstance(outcome.get("protocol_violation"), bool):
+                raise ValueError("outcome.protocol_violation must be a boolean or null")
+            outcome_summary = str(outcome.get("summary") or "")
+            assert_no_secret(outcome_summary, "outcome.summary")
+
+        # Validate attributions syntax before transaction
+        for idx, attr in enumerate(attrs_list):
+            if not isinstance(attr, dict):
+                raise ValueError(f"attributions[{idx}] must be an object")
+            role = str(attr.get("role") or "").strip()
+            if role not in AGENT_ROLES:
+                raise ValueError(f"attributions[{idx}].role must be one of {AGENT_ROLES}")
+            model_id = str(attr.get("model_id") or "unknown").strip()
+            if not is_valid_experience_model_id(model_id):
+                raise ValueError(f"attributions[{idx}].model_id is invalid: {model_id!r}")
+            contrib = str(attr.get("contribution") or "").strip()
+            if contrib not in CONTRIBUTION_TYPES:
+                raise ValueError(f"attributions[{idx}].contribution must be one of {CONTRIBUTION_TYPES}")
+            notes = str(attr.get("notes") or "")
+            assert_no_secret(notes, f"attributions[{idx}].notes")
+
+        calls_inserted = 0
+        calls_skipped = 0
+        calls_enriched = 0
+        attrs_inserted = 0
+        attrs_skipped_duplicate = 0
+        attribution_skipped_reasons: List[Dict[str, Any]] = []
+
+        def _cost_matches(existing_cost: Any, new_cost: Any) -> bool:
+            if new_cost is None:
+                return True
+            if existing_cost is None:
+                return False
+            return abs(float(existing_cost) - float(new_cost)) <= 1e-8
+
+        with self.transaction():
+            existing_task = self._conn.execute(
+                "SELECT task_class, summary, risk_level, reversible, execution_path, "
+                "deliberation_level, candidate_models_json, metadata_json "
+                "FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if existing_task is None:
+                self.record_task(
+                    task_id=task_id,
+                    task_class=task_class,
+                    risk_level=risk_level,
+                    reversible=reversible,
+                    mode=mode,
+                    budget_mode=budget_mode,
+                    max_calls=max_calls,
+                    policy_version=str(task.get("policy_version") or policy_version),
+                    system_mode=str(task.get("system_mode") or system_mode),
+                    summary=summary,
+                    task_budget_usd=task.get("task_budget_usd"),
+                    execution_path=task.get("execution_path"),
+                    deliberation_level=task.get("deliberation_level"),
+                    candidate_models=candidate_models,
+                    metadata=metadata,
+                )
+            else:
+                if str(existing_task["task_class"]) != task_class:
+                    raise ValueError(
+                        f"Conflicting task_class for existing task '{task_id}': "
+                        f"stored={existing_task['task_class']!r}, incoming={task_class!r}"
+                    )
+                if "risk_level" in task and str(existing_task["risk_level"]) != risk_level:
+                    raise ValueError(
+                        f"Conflicting risk_level for existing task '{task_id}': "
+                        f"stored={existing_task['risk_level']!r}, incoming={risk_level!r}"
+                    )
+                if "reversible" in task and bool(existing_task["reversible"]) != reversible:
+                    raise ValueError(
+                        f"Conflicting reversible flag for existing task '{task_id}': "
+                        f"stored={bool(existing_task['reversible'])!r}, incoming={reversible!r}"
+                    )
+                try:
+                    existing_meta = json.loads(existing_task["metadata_json"]) if existing_task["metadata_json"] else {}
+                    if not isinstance(existing_meta, dict):
+                        existing_meta = {}
+                except json.JSONDecodeError:
+                    existing_meta = {}
+                merged_meta = dict(existing_meta)
+                for k, v in metadata.items():
+                    if k not in merged_meta:
+                        merged_meta[k] = v
+                try:
+                    existing_cands = json.loads(existing_task["candidate_models_json"]) if existing_task["candidate_models_json"] else []
+                except json.JSONDecodeError:
+                    existing_cands = []
+                new_cands = existing_cands if existing_cands else (candidate_models or [])
+                self._conn.execute(
+                    """
+                    UPDATE tasks
+                    SET updated_at = ?,
+                        summary = CASE WHEN summary = '' THEN ? ELSE summary END,
+                        execution_path = COALESCE(execution_path, ?),
+                        deliberation_level = COALESCE(deliberation_level, ?),
+                        candidate_models_json = ?,
+                        metadata_json = ?
+                    WHERE task_id = ?
+                    """,
+                    (
+                        utc_now_iso(),
+                        summary,
+                        task.get("execution_path"),
+                        task.get("deliberation_level"),
+                        json.dumps(new_cands, ensure_ascii=False),
+                        json.dumps(merged_meta, ensure_ascii=False),
+                        task_id,
+                    ),
+                )
+
+            for att in prepared_attempts:
+                by_id = self._conn.execute(
+                    "SELECT call_id, idempotency_key, task_id, role, phase, model_id, status, "
+                    "latency_ms, error_kind, cost_usd, input_tokens, output_tokens, "
+                    "reasoning_tokens, cached_tokens, protocol_valid, notes "
+                    "FROM calls WHERE call_id = ?",
+                    (att["call_id"],),
+                ).fetchone()
+                by_key = self._conn.execute(
+                    "SELECT call_id, idempotency_key, task_id, role, phase, model_id, status, "
+                    "latency_ms, error_kind, cost_usd, input_tokens, output_tokens, "
+                    "reasoning_tokens, cached_tokens, protocol_valid, notes "
+                    "FROM calls WHERE idempotency_key = ?",
+                    (att["idempotency_key"],),
+                ).fetchone()
+                if by_id is not None and by_key is not None and by_id["call_id"] != by_key["call_id"]:
+                    raise ValueError(
+                        f"Conflicting call_id '{att['call_id']}' and idempotency_key "
+                        f"'{att['idempotency_key']}' match different existing calls"
+                    )
+                existing_call = by_id if by_id is not None else by_key
+                if existing_call is not None:
+                    new_pv = _opt_bool(att["protocol_valid"])
+                    same = (
+                        existing_call["task_id"] == task_id
+                        and existing_call["role"] == att["role"]
+                        and existing_call["phase"] == att["phase"]
+                        and existing_call["model_id"] == att["model_id"]
+                        and existing_call["status"] == att["status"]
+                        and existing_call["error_kind"] == att["error_kind"]
+                        and (att["latency_ms"] is None or existing_call["latency_ms"] in (None, att["latency_ms"]))
+                        and _cost_matches(existing_call["cost_usd"], att["cost_usd"])
+                        and (att["input_tokens"] is None or existing_call["input_tokens"] in (None, att["input_tokens"]))
+                        and (att["output_tokens"] is None or existing_call["output_tokens"] in (None, att["output_tokens"]))
+                        and (att["reasoning_tokens"] is None or existing_call["reasoning_tokens"] in (None, att["reasoning_tokens"]))
+                        and (att["cached_tokens"] is None or existing_call["cached_tokens"] in (None, att["cached_tokens"]))
+                        and (new_pv is None or existing_call["protocol_valid"] in (None, new_pv))
+                    )
+                    if not same:
+                        raise ValueError(
+                            f"Conflicting call_id/idempotency_key '{att['call_id']}' already exists with different fields"
+                        )
+                    if existing_call["latency_ms"] is None and att["latency_ms"] is not None:
+                        existing_notes = str(existing_call["notes"] or "")
+                        tag = f"duration_source={att['duration_source']}" if att["duration_source"] else ""
+                        enriched_notes = (
+                            f"{existing_notes}; {tag}".strip("; ")
+                            if tag and tag not in existing_notes
+                            else existing_notes
+                        )
+                        self._conn.execute(
+                            "UPDATE calls SET latency_ms = ?, notes = ? WHERE call_id = ?",
+                            (att["latency_ms"], enriched_notes, existing_call["call_id"]),
+                        )
+                        calls_enriched += 1
+                    else:
+                        calls_skipped += 1
+                    continue
+
+                inserted = self.record_call(
+                    call_id=att["call_id"],
+                    idempotency_key=att["idempotency_key"],
+                    task_id=task_id,
+                    role=att["role"],
+                    phase=att["phase"],
+                    model_id=att["model_id"],
+                    status=att["status"],
+                    input_tokens=att["input_tokens"],
+                    output_tokens=att["output_tokens"],
+                    reasoning_tokens=att["reasoning_tokens"],
+                    cached_tokens=att["cached_tokens"],
+                    cost_usd=att["cost_usd"],
+                    cost_is_estimated=att["cost_is_estimated"],
+                    latency_ms=att["latency_ms"],
+                    protocol_valid=att["protocol_valid"],
+                    error_kind=att["error_kind"],
+                    notes=att["notes"],
+                )
+                if inserted:
+                    calls_inserted += 1
+                else:
+                    calls_skipped += 1
+
+            effective_vtype: Optional[str] = None
+            existing_outcome_row = self._conn.execute(
+                "SELECT verification_type FROM outcomes WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if outcome is not None and outcome_status is not None:
+                if existing_outcome_row is not None:
+                    prev_vt = str(existing_outcome_row["verification_type"])
+                    if prev_vt in ("deterministic", "human") and outcome_vtype not in ("deterministic", "human"):
+                        raise ValueError(
+                            f"Refusing to downgrade verification_type for task '{task_id}' "
+                            f"from trusted '{prev_vt}' to '{outcome_vtype}'"
+                        )
+                self.record_outcome(
+                    task_id=task_id,
+                    status=outcome_status,
+                    verification_type=outcome_vtype,
+                    first_pass_success=outcome.get("first_pass_success"),
+                    rework_required=outcome.get("rework_required"),
+                    positive_correction=outcome.get("positive_correction"),
+                    negative_flip=outcome.get("negative_flip"),
+                    protocol_violation=bool(outcome.get("protocol_violation", False)),
+                    experiment_group=outcome.get("experiment_group"),
+                    summary=outcome_summary,
+                )
+                effective_vtype = outcome_vtype
+            else:
+                effective_vtype = str(existing_outcome_row["verification_type"]) if existing_outcome_row else None
+
+            for idx, attr in enumerate(attrs_list):
+                participant_id = str(attr.get("participant_id") or f"{attr['role']}:{attr['model_id']}").strip()
+                role = str(attr["role"]).strip()
+                model_id = str(attr["model_id"]).strip()
+                contrib = str(attr["contribution"]).strip()
+                evidence_ref = str(attr.get("evidence_ref") or "").strip() or None
+                notes = str(attr.get("notes") or "")
+
+                skip_reason: Optional[str] = None
+                if effective_vtype is None:
+                    skip_reason = "no_outcome"
+                elif effective_vtype not in ("deterministic", "human"):
+                    skip_reason = "untrusted_verification"
+                elif not evidence_ref:
+                    skip_reason = "missing_evidence_ref"
+                elif model_id == "unknown":
+                    skip_reason = "unknown_model"
+                elif contrib == "unknown":
+                    skip_reason = "unknown_contribution"
+
+                if skip_reason is not None:
+                    attribution_skipped_reasons.append(
+                        {"index": idx, "model_id": model_id, "role": role, "reason": skip_reason}
+                    )
+                    continue
+
+                dup = self._conn.execute(
+                    """
+                    SELECT id FROM attributions
+                    WHERE task_id = ? AND participant_id = ? AND role = ?
+                      AND model_id = ? AND contribution = ? AND COALESCE(evidence_ref, '') = COALESCE(?, '')
+                    """,
+                    (task_id, participant_id, role, model_id, contrib, evidence_ref),
+                ).fetchone()
+                if dup is not None:
+                    attrs_skipped_duplicate += 1
+                    continue
+
+                self.record_attribution(
+                    task_id=task_id,
+                    participant_id=participant_id,
+                    role=role,
+                    model_id=model_id,
+                    contribution=contrib,
+                    evidence_ref=evidence_ref,
+                    notes=notes,
+                )
+                attrs_inserted += 1
+
+        return {
+            "task_id": task_id,
+            "calls_inserted": calls_inserted,
+            "calls_enriched": calls_enriched,
+            "calls_skipped_duplicate": calls_skipped,
+            "outcome_recorded": outcome is not None,
+            "verification_type": effective_vtype,
+            "attributions_inserted": attrs_inserted,
+            "attributions_skipped_duplicate": attrs_skipped_duplicate,
+            "attributions_skipped_reasons": attribution_skipped_reasons,
+        }
+
+    def summarize_sampling_health(
+        self,
+        available_models: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """Summarize sampling pipeline health across registered formal tables and legacy experiences.
+
+        Scope note: metrics reflect only records registered in this SQLite ledger; they cannot
+        measure unlogged host calls.
+        """
+        task_rows = self._conn.execute(
+            "SELECT task_id, status FROM tasks"
+        ).fetchall()
+        tasks_total = len(task_rows)
+        task_status_counts: Dict[str, int] = {}
+        for r in task_rows:
+            st = str(r["status"])
+            task_status_counts[st] = task_status_counts.get(st, 0) + 1
+
+        call_rows = self._conn.execute(
+            "SELECT task_id, model_id, status, latency_ms, error_kind FROM calls"
+        ).fetchall()
+        calls_total = len(call_rows)
+        timed_calls = 0
+        empty_output_calls = 0
+        invalid_output_calls = 0
+        timeout_calls = 0
+        error_calls = 0
+        calls_by_model: Dict[str, Dict[str, Any]] = {}
+        for r in call_rows:
+            mid = str(r["model_id"])
+            bucket = calls_by_model.setdefault(
+                mid,
+                {
+                    "model_id": mid,
+                    "provider": provider_for_model_id(mid),
+                    "total": 0,
+                    "observation_count": 0,
+                    "skipped_count": 0,
+                    "timed_count": 0,
+                    "empty_output_count": 0,
+                    "invalid_output_count": 0,
+                    "timeout_count": 0,
+                    "stability_issue_count": 0,
+                    "error_count": 0,
+                },
+            )
+            bucket["total"] += 1
+            ek = r["error_kind"]
+            st = str(r["status"])
+            if st == "skipped" and ek is None:
+                bucket["skipped_count"] += 1
+            else:
+                bucket["observation_count"] += 1
+            if r["latency_ms"] is not None:
+                timed_calls += 1
+                bucket["timed_count"] += 1
+            is_empty = ek == "empty_output"
+            is_invalid = ek == "invalid_output"
+            is_timeout = ek == "timeout" or st == "timeout"
+            if is_empty:
+                empty_output_calls += 1
+                bucket["empty_output_count"] += 1
+            if is_invalid:
+                invalid_output_calls += 1
+                bucket["invalid_output_count"] += 1
+            if is_timeout:
+                timeout_calls += 1
+                bucket["timeout_count"] += 1
+            if is_empty or is_invalid or is_timeout:
+                bucket["stability_issue_count"] += 1
+            if ek is not None or st in ("failed", "timeout", "error"):
+                error_calls += 1
+                bucket["error_count"] += 1
+
+        for bucket in calls_by_model.values():
+            tot = bucket["total"]
+            obs = bucket["observation_count"]
+            bucket["latency_coverage"] = round(bucket["timed_count"] / tot, 4) if tot > 0 else 0.0
+            issue_cnt = bucket["empty_output_count"] + bucket["invalid_output_count"]
+            bucket["delivery_issue_rate"] = round(issue_cnt / obs, 4) if obs > 0 else None
+            bucket["delivery_issue_rate_all"] = round(issue_cnt / tot, 4) if tot > 0 else None
+
+        outcome_rows = self._conn.execute(
+            "SELECT task_id, status, verification_type FROM outcomes"
+        ).fetchall()
+        outcome_by_task = {str(r["task_id"]): dict(r) for r in outcome_rows}
+        by_verification_type: Dict[str, int] = {}
+        for r in outcome_rows:
+            vt = str(r["verification_type"])
+            by_verification_type[vt] = by_verification_type.get(vt, 0) + 1
+
+        attr_rows = self._conn.execute(
+            """
+            SELECT a.task_id, a.model_id, a.contribution, a.evidence_ref, o.verification_type
+            FROM attributions a
+            LEFT JOIN outcomes o ON o.task_id = a.task_id
+            """
+        ).fetchall()
+        trusted_attrs = 0
+        untrusted_attrs = 0
+        trusted_tasks: set[str] = set()
+        attrs_by_model: Dict[str, Dict[str, int]] = {}
+        attr_task_ids: set[str] = set()
+        for r in attr_rows:
+            tid = str(r["task_id"])
+            attr_task_ids.add(tid)
+            mid = str(r["model_id"])
+            vt = r["verification_type"]
+            has_evidence = bool(str(r["evidence_ref"] or "").strip())
+            m_bucket = attrs_by_model.setdefault(mid, {"trusted": 0, "untrusted": 0})
+            if (
+                vt in ("deterministic", "human")
+                and r["contribution"] != "unknown"
+                and has_evidence
+                and mid != "unknown"
+            ):
+                trusted_attrs += 1
+                trusted_tasks.add(tid)
+                m_bucket["trusted"] += 1
+            else:
+                untrusted_attrs += 1
+                m_bucket["untrusted"] += 1
+
+        # Diagnose tasks without trusted attributions
+        unattributed_reasons: Dict[str, int] = {}
+        task_models: Dict[str, set[str]] = {}
+        for r in call_rows:
+            task_models.setdefault(str(r["task_id"]), set()).add(str(r["model_id"]))
+        for r in task_rows:
+            tid = str(r["task_id"])
+            if tid in trusted_tasks:
+                continue
+            out = outcome_by_task.get(tid)
+            if out is None:
+                reason = "no_outcome"
+            elif out["verification_type"] not in ("deterministic", "human"):
+                reason = "untrusted_verification"
+            else:
+                if tid not in attr_task_ids:
+                    models_in_task = task_models.get(tid, set())
+                    reason = "unknown_model" if models_in_task == {"unknown"} else "missing_attribution_or_evidence"
+                else:
+                    reason = "missing_evidence_or_unknown_contribution"
+            unattributed_reasons[reason] = unattributed_reasons.get(reason, 0) + 1
+
+        # Legacy lightweight experiences summary
+        exp_summary = self.summarize_experiences()
+        exp_list = self.list_experiences()
+        exp_timed = sum(1 for e in exp_list if e.get("duration_ms") is not None)
+        exp_obs = sum(
+            1
+            for e in exp_list
+            if any(
+                e.get(k) is not None
+                for k in (
+                    "duration_ms",
+                    "duration_source",
+                    "timeout",
+                    "retry_count",
+                    "complexity",
+                    "verification_source",
+                    "error_kind",
+                    "context_bucket",
+                )
+            )
+        )
+        exp_empty = sum(1 for e in exp_list if e.get("error_kind") == "empty_output")
+        exp_invalid = sum(1 for e in exp_list if e.get("error_kind") == "invalid_output")
+        exp_timeout = sum(1 for e in exp_list if e.get("timeout") or e.get("error_kind") == "timeout")
+
+        observed_models = sorted(
+            set(calls_by_model.keys())
+            | set(attrs_by_model.keys())
+            | {str(e["model_id"]) for e in exp_list if e.get("model_id")}
+        )
+        alias_matches: List[Dict[str, Any]] = []
+        unmapped_models: List[Dict[str, Any]] = []
+        avail_clean = sorted({str(m).strip() for m in (available_models or ()) if isinstance(m, str) and m.strip()})
+        avail_set = set(avail_clean)
+        covered_canonical: set[str] = set()
+        uncovered_models: List[str] = []
+        if avail_clean:
+            for mid in observed_models:
+                resolved = resolve_model_identity(mid, avail_clean)
+                if resolved["match_status"] in ("unique_alias", "ambiguous"):
+                    alias_matches.append(resolved)
+                elif resolved["match_status"] == "unmapped":
+                    unmapped_models.append(resolved)
+                if resolved["canonical_id"] in avail_set:
+                    covered_canonical.add(resolved["canonical_id"])
+            uncovered_models = [m for m in avail_clean if m not in covered_canonical]
+
+        legacy_stab_map: Dict[str, Dict[str, int]] = {}
+        for e in exp_list:
+            mid = str(e.get("model_id") or "")
+            if not mid:
+                continue
+            has_obs = any(
+                e.get(k) is not None
+                for k in (
+                    "duration_ms",
+                    "duration_source",
+                    "timeout",
+                    "retry_count",
+                    "complexity",
+                    "verification_source",
+                    "error_kind",
+                    "context_bucket",
+                )
+            )
+            if not has_obs:
+                continue
+            sb = legacy_stab_map.setdefault(
+                mid,
+                {
+                    "observation_count": 0,
+                    "empty_output_count": 0,
+                    "invalid_output_count": 0,
+                    "timeout_count": 0,
+                    "issue_count": 0,
+                },
+            )
+            sb["observation_count"] += 1
+            ek = e.get("error_kind")
+            is_empty = ek == "empty_output"
+            is_invalid = ek == "invalid_output"
+            is_timeout = bool(e.get("timeout")) or ek == "timeout"
+            if is_empty:
+                sb["empty_output_count"] += 1
+            if is_invalid:
+                sb["invalid_output_count"] += 1
+            if is_timeout:
+                sb["timeout_count"] += 1
+            if is_empty or is_invalid or is_timeout:
+                sb["issue_count"] += 1
+
+        return {
+            "scope": "registered_records_only",
+            "available_models_count": len(avail_clean) if avail_clean else None,
+            "observed_models_count": len(observed_models),
+            "covered_models_count": len(covered_canonical) if avail_clean else None,
+            "uncovered_models": uncovered_models if avail_clean else [],
+            "tasks": {
+                "total": tasks_total,
+                "open": task_status_counts.get("open", 0),
+                "closed": task_status_counts.get("closed", 0),
+                "pending_verification": task_status_counts.get("pending_verification", 0),
+                "by_status": task_status_counts,
+            },
+            "calls": {
+                "total": calls_total,
+                "timed_count": timed_calls,
+                "latency_coverage": round(timed_calls / calls_total, 4) if calls_total > 0 else 0.0,
+                "empty_output_count": empty_output_calls,
+                "invalid_output_count": invalid_output_calls,
+                "timeout_count": timeout_calls,
+                "error_count": error_calls,
+                "by_model": [calls_by_model[k] for k in sorted(calls_by_model)],
+            },
+            "outcomes": {
+                "total": len(outcome_rows),
+                "by_verification_type": by_verification_type,
+            },
+            "attributions": {
+                "total": len(attr_rows),
+                "trusted_count": trusted_attrs,
+                "untrusted_count": untrusted_attrs,
+                "by_model": [
+                    {"model_id": k, "provider": provider_for_model_id(k), **attrs_by_model[k]}
+                    for k in sorted(attrs_by_model)
+                ],
+            },
+            "unattributed_reasons": unattributed_reasons,
+            "legacy_experiences": {
+                "total": exp_summary["total"],
+                "observation_count": exp_obs,
+                "observation_coverage": round(exp_obs / exp_summary["total"], 4) if exp_summary["total"] > 0 else 0.0,
+                "timed_count": exp_timed,
+                "latency_coverage": round(exp_timed / exp_summary["total"], 4) if exp_summary["total"] > 0 else 0.0,
+                "empty_output_count": exp_empty,
+                "invalid_output_count": exp_invalid,
+                "timeout_count": exp_timeout,
+                "by_model_delivery": exp_summary.get("by_model_delivery", []),
+                "by_model_timing": exp_summary.get("by_model_timing", []),
+                "by_model_stability": [
+                    {"model_id": k, "provider": provider_for_model_id(k), **legacy_stab_map[k]}
+                    for k in sorted(legacy_stab_map)
+                ],
+            },
+            "alias_matches": alias_matches,
+            "unmapped_models": unmapped_models,
+        }
 
 
 def compute_experiment_run_status(

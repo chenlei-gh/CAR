@@ -46,6 +46,7 @@ from .evolution import (
     gate_policy_promotion,
     propose_policy_candidate,
     rollback_policy,
+    update_policy_pricing,
 )
 from .experiments import (
     ExperimentRunner,
@@ -57,6 +58,7 @@ from .ledger import (
     DEFAULT_DATA_DIR, Ledger, SchemaIncompatibleError, EXPERIENCE_DURATION_SOURCES,
     EXPERIENCE_COMPLEXITY_LEVELS, EXPERIENCE_VERIFICATION_SOURCES,
     EXPERIENCE_ERROR_KINDS, EXPERIENCE_CONTEXT_BUCKETS,
+    provider_for_model_id, resolve_model_identity,
 )
 from .models import AGENT_ROLES, EvidenceItem, OUTCOME_STATUSES, TASK_CLASSES, TaskSpec
 from .policy import (
@@ -102,6 +104,216 @@ def _load_json_arg(raw_or_path: str) -> Any:
 def _emit(payload: Any, exit_code: int = 0) -> int:
     print(json.dumps(payload, indent=2, ensure_ascii=False))
     return exit_code
+
+
+def _build_model_rankings(
+    *,
+    profiles: Dict[str, Any],
+    health: Dict[str, Any],
+    pricing: Dict[str, Any],
+    available_models: List[str],
+    ref_input_tokens: int,
+    ref_output_tokens: int,
+) -> Dict[str, Any]:
+    """Build full multi-dimensional model rankings without hiding cold-start models.
+
+    Missing metrics stay ``None`` with ``status='insufficient_data'``; never coerces unknown
+    quality, speed, or stability to zero.
+    """
+    pricing_models = pricing.get("models") if isinstance(pricing, dict) and isinstance(pricing.get("models"), dict) else {}
+    call_by_model = {
+        row["model_id"]: row
+        for row in (health.get("calls", {}).get("by_model") or [])
+    }
+    legacy_by_model = {
+        row["model_id"]: row
+        for row in (health.get("legacy_experiences", {}).get("by_model_delivery") or [])
+    }
+    legacy_stab_by_model = {
+        row["model_id"]: row
+        for row in (health.get("legacy_experiences", {}).get("by_model_stability") or [])
+    }
+    all_ids = sorted(
+        set(available_models)
+        | set(profiles.keys())
+        | set(pricing_models.keys())
+        | set(call_by_model.keys())
+        | set(legacy_by_model.keys())
+    )
+    ref_in = max(0, int(ref_input_tokens))
+    ref_out = max(0, int(ref_output_tokens))
+
+    rows: List[Dict[str, Any]] = []
+    for mid in all_ids:
+        prof = profiles.get(mid) or {}
+        price_entry = pricing_models.get(mid) if isinstance(pricing_models.get(mid), dict) else None
+        ref_usd: Optional[float] = None
+        ref_raw_cny: Optional[float] = None
+        cost_source = "unavailable"
+        if price_entry is not None:
+            in_r = price_entry.get("input_per_1m_usd")
+            out_r = price_entry.get("output_per_1m_usd")
+            if isinstance(in_r, (int, float)) and not isinstance(in_r, bool) and isinstance(out_r, (int, float)) and not isinstance(out_r, bool):
+                ref_usd = round(((ref_in * float(in_r)) + (ref_out * float(out_r))) / 1_000_000.0, 8)
+                cost_source = "pricing_prior"
+            raw_in = price_entry.get("raw_input_per_1m")
+            raw_out = price_entry.get("raw_output_per_1m")
+            if (
+                price_entry.get("raw_currency") == "CNY"
+                and isinstance(raw_in, (int, float)) and not isinstance(raw_in, bool)
+                and isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool)
+            ):
+                ref_raw_cny = round(((ref_in * float(raw_in)) + (ref_out * float(raw_out))) / 1_000_000.0, 6)
+        avg_cost_usd = prof.get("avg_cost_usd")
+        if avg_cost_usd is not None:
+            cost_source = "avg_cost_usd"
+
+        latency_block = prof.get("latency") or {}
+        task_lat = latency_block.get("task") or {}
+        speed_ms = latency_block.get("effective_ms")
+        speed_source = "call_latency" if speed_ms is not None else None
+        if speed_ms is None and task_lat.get("effective_ms") is not None:
+            speed_ms = task_lat.get("effective_ms")
+            speed_source = "task_duration"
+
+        call_stats = call_by_model.get(mid)
+        leg_stats = legacy_by_model.get(mid)
+        leg_stab = legacy_stab_by_model.get(mid)
+        call_obs = (
+            call_stats["observation_count"]
+            if call_stats and "observation_count" in call_stats
+            else (call_stats["total"] if call_stats else 0)
+        )
+        call_issues = (
+            call_stats["stability_issue_count"]
+            if call_stats and "stability_issue_count" in call_stats
+            else (
+                call_stats["empty_output_count"] + call_stats["invalid_output_count"] + call_stats["timeout_count"]
+                if call_stats else 0
+            )
+        )
+        leg_obs = leg_stab["observation_count"] if leg_stab else (leg_stats["observation_count"] if leg_stats else 0)
+        leg_issues = leg_stab["issue_count"] if leg_stab else (leg_stats["delivery_issue_count"] if leg_stats else 0)
+        stability_obs = call_obs + leg_obs
+        stability_issues = call_issues + leg_issues
+        stability_issue_rate = round(stability_issues / stability_obs, 4) if stability_obs > 0 else None
+
+        trusted_n = int(prof.get("verified_attribution_samples") or 0)
+        bayes_mean = prof.get("bayesian_mean") if trusted_n > 0 else None
+        cred_lower = prof.get("credible_lower") if trusted_n > 0 else None
+
+        eff_cost = avg_cost_usd if avg_cost_usd is not None else ref_usd
+        cost_per_success = (
+            round(float(eff_cost) / float(bayes_mean), 8)
+            if (eff_cost is not None and bayes_mean is not None and float(bayes_mean) > 0.0)
+            else None
+        )
+
+        identity = resolve_model_identity(mid, available_models) if available_models else {
+            "match_status": "exact" if "/" in mid else "unmapped",
+            "canonical_id": mid if "/" in mid else None,
+            "provider": provider_for_model_id(mid),
+        }
+
+        rows.append({
+            "model_id": mid,
+            "provider": identity["provider"],
+            "match_status": identity["match_status"],
+            "in_live_inventory": mid in set(available_models) if available_models else None,
+            "price": {
+                "status": "ok" if ref_usd is not None or avg_cost_usd is not None else "insufficient_data",
+                "reference_cost_usd": ref_usd,
+                "reference_cost_cny": ref_raw_cny,
+                "empirical_avg_cost_usd": avg_cost_usd,
+                "source": cost_source,
+            },
+            "speed": {
+                "status": "ok" if speed_ms is not None else "insufficient_data",
+                "effective_ms": speed_ms,
+                "source": speed_source,
+                "p50_ms": latency_block.get("p50_ms") if latency_block.get("p50_ms") is not None else task_lat.get("p50_ms"),
+                "p95_ms": latency_block.get("p95_ms") if latency_block.get("p95_ms") is not None else task_lat.get("p95_ms"),
+                "cvar90_ms": latency_block.get("cvar90_ms") if latency_block.get("cvar90_ms") is not None else task_lat.get("cvar90_ms"),
+                "call_health": latency_block.get("health"),
+                "task_health": task_lat.get("health"),
+            },
+            "stability": {
+                "status": "ok" if stability_obs > 0 else "insufficient_data",
+                "observed_count": stability_obs,
+                "issue_count": stability_issues,
+                "issue_rate": stability_issue_rate,
+                "empty_output_count": (call_stats["empty_output_count"] if call_stats else 0) + (leg_stats["empty_output_count"] if leg_stats else 0),
+                "invalid_output_count": (call_stats["invalid_output_count"] if call_stats else 0) + (leg_stats["invalid_output_count"] if leg_stats else 0),
+                "timeout_count": (call_stats["timeout_count"] if call_stats else 0) + (leg_stab["timeout_count"] if leg_stab else 0),
+            },
+            "quality": {
+                "status": prof.get("calibration_status", "insufficient_data") if trusted_n > 0 else "insufficient_data",
+                "verified_samples": trusted_n,
+                "bayesian_mean": bayes_mean,
+                "credible_lower": cred_lower,
+                "credible_upper": prof.get("credible_upper") if trusted_n > 0 else None,
+            },
+            "cost_effectiveness": {
+                "status": "ok" if cost_per_success is not None else "insufficient_data",
+                "expected_cost_per_success_usd": cost_per_success,
+                "cost_source": cost_source if cost_per_success is not None else "unavailable",
+            },
+            "by_task_class": prof.get("by_task_class") or {},
+        })
+
+    def _sorted_view(key_fn, *, reverse: bool = False):
+        scored = [r for r in rows if key_fn(r) is not None]
+        missing = [r for r in rows if key_fn(r) is None]
+        scored.sort(key=lambda r: (key_fn(r), r["model_id"]), reverse=reverse)
+        missing.sort(key=lambda r: r["model_id"])
+        ranked = []
+        for idx, r in enumerate(scored, start=1):
+            ranked.append({"rank": idx, "model_id": r["model_id"], "status": "ok", "value": key_fn(r)})
+        for r in missing:
+            ranked.append({"rank": None, "model_id": r["model_id"], "status": "insufficient_data", "value": None})
+        return ranked
+
+    # Pareto frontier on (lower reference/empirical cost, higher bayesian quality)
+    pq_candidates = [
+        r for r in rows
+        if (r["price"]["empirical_avg_cost_usd"] is not None or r["price"]["reference_cost_usd"] is not None)
+        and r["quality"]["bayesian_mean"] is not None
+    ]
+    pareto_pq: List[str] = []
+    for a in pq_candidates:
+        ca = a["price"]["empirical_avg_cost_usd"] if a["price"]["empirical_avg_cost_usd"] is not None else a["price"]["reference_cost_usd"]
+        qa = a["quality"]["bayesian_mean"]
+        dominated = False
+        for b in pq_candidates:
+            if b["model_id"] == a["model_id"]:
+                continue
+            cb = b["price"]["empirical_avg_cost_usd"] if b["price"]["empirical_avg_cost_usd"] is not None else b["price"]["reference_cost_usd"]
+            qb = b["quality"]["bayesian_mean"]
+            if cb <= ca and qb >= qa and (cb < ca or qb > qa):
+                dominated = True
+                break
+        if not dominated:
+            pareto_pq.append(a["model_id"])
+
+    return {
+        "total_models": len(rows),
+        "reference_tokens": {"input": ref_in, "output": ref_out},
+        "pricing_version": pricing.get("version") if isinstance(pricing, dict) else "unset",
+        "rankings": {
+            "price": _sorted_view(lambda r: r["price"]["empirical_avg_cost_usd"] if r["price"]["empirical_avg_cost_usd"] is not None else r["price"]["reference_cost_usd"]),
+            "speed": _sorted_view(lambda r: r["speed"]["effective_ms"]),
+            "stability": _sorted_view(lambda r: r["stability"]["issue_rate"]),
+            "quality": _sorted_view(lambda r: r["quality"]["bayesian_mean"], reverse=True),
+            "cost_effectiveness": _sorted_view(lambda r: r["cost_effectiveness"]["expected_cost_per_success_usd"]),
+        },
+        "pareto_price_quality": sorted(pareto_pq),
+        "models": rows,
+        "alias_matches": health.get("alias_matches", []),
+        "note": (
+            "Cold-start price rankings reflect configured list prices only—not capability, speed, or live billing. "
+            "Dimensions with insufficient verified data are explicitly marked 'insufficient_data' instead of zero."
+        ),
+    }
 
 
 def _parse_bool(value: Any, field_name: str, default: Optional[bool] = False) -> Optional[bool]:
@@ -285,6 +497,10 @@ def build_parser() -> argparse.ArgumentParser:
     view = models_parser.add_mutually_exclusive_group()
     view.add_argument("--health", action="store_true")
     view.add_argument("--performance", action="store_true")
+    view.add_argument("--rank", action="store_true", help="Show full multi-dimensional rankings across all known/candidate models.")
+    models_parser.add_argument("--models", default="", help="Optional comma-separated candidate model IDs for --rank.")
+    models_parser.add_argument("--input-tokens", type=int, default=20000, help="Reference input tokens for price ranking (default: 20000).")
+    models_parser.add_argument("--output-tokens", type=int, default=4000, help="Reference output tokens for price ranking (default: 4000).")
 
     p_eval = sub.add_parser("evaluate", help="Compute metrics, experiment comparison, or attribution summary.")
     p_eval.add_argument("--mode", choices=("metrics", "experiments", "attributions"), default="metrics")
@@ -315,6 +531,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_prb = p_pol_sub.add_parser("rollback")
     p_prb.add_argument("--to-version", required=True)
     p_prb.add_argument("--reason", required=True)
+    p_psp = p_pol_sub.add_parser(
+        "set-pricing",
+        help="Explicit operator-initiated pricing table update (creates a versioned active policy without altering guardrails or tunable rules).",
+    )
+    p_psp.add_argument("--version", required=True, help="New policy version identifier (must not already exist).")
+    p_psp.add_argument("--pricing", required=True, help="JSON file path or inline JSON object for the pricing block.")
+    p_psp.add_argument("--description", default="", help="Optional description for this pricing update.")
+    p_psp.add_argument(
+        "--merge",
+        action="store_true",
+        help="Merge provided pricing.models into the current active pricing.models instead of replacing them.",
+    )
     p_pg = p_pol_sub.add_parser("gate")
     p_pg.add_argument("--candidate-version", required=True)
     p_pg.add_argument("--baseline-heldout", default=None)
@@ -510,6 +738,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_experience_add.add_argument("--error-kind", choices=EXPERIENCE_ERROR_KINDS)
     p_experience_add.add_argument("--context-bucket", choices=EXPERIENCE_CONTEXT_BUCKETS)
     p_experience_sub.add_parser("summary", help="Aggregate experience counts by model, task class, and role.")
+
+    p_sample = sub.add_parser(
+        "sample",
+        help="Atomically record a structured work item, its call attempts, outcome, and gated attributions.",
+    )
+    p_sample_sub = p_sample.add_subparsers(dest="sample_cmd", required=True)
+    p_sample_rec = p_sample_sub.add_parser("record")
+    p_sample_rec.add_argument("--input", required=True, help="Sample JSON string, file path, or '-'.")
+
+    p_sampling = sub.add_parser(
+        "sampling",
+        help="Inspect sampling pipeline health, timing coverage, and attribution gaps.",
+    )
+    p_sampling_sub = p_sampling.add_subparsers(dest="sampling_cmd", required=True)
+    p_sampling_health = p_sampling_sub.add_parser("health")
+    p_sampling_health.add_argument("--models", default="", help="Optional comma-separated live model IDs to compute coverage and alias hints.")
 
     p_aud = sub.add_parser("export-audit", help="Export recent audit events.")
     p_aud.add_argument("--limit", type=int, default=50)
@@ -796,8 +1040,39 @@ def main(argv: Optional[List[str]] = None) -> int:
                 props = payload if isinstance(payload, list) else payload.get("proposals", [])
                 return _emit(classify_disagreement(props))
 
-        if args.command == "models":
+        if args.command == "sampling" and args.sampling_cmd == "health":
+            avail = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else []
             if not paths["db"].exists():
+                return _emit({
+                    "scope": "registered_records_only",
+                    "available_models_count": len(avail) if avail else None,
+                    "observed_models_count": 0,
+                    "covered_models_count": 0 if avail else None,
+                    "uncovered_models": sorted(set(avail)),
+                    "tasks": {"total": 0, "open": 0, "closed": 0, "pending_verification": 0, "by_status": {}},
+                    "calls": {"total": 0, "timed_count": 0, "latency_coverage": 0.0, "empty_output_count": 0, "invalid_output_count": 0, "timeout_count": 0, "error_count": 0, "by_model": []},
+                    "outcomes": {"total": 0, "by_verification_type": {}},
+                    "attributions": {"total": 0, "trusted_count": 0, "untrusted_count": 0, "by_model": []},
+                    "unattributed_reasons": {},
+                    "legacy_experiences": {"total": 0, "observation_count": 0, "observation_coverage": 0.0, "timed_count": 0, "latency_coverage": 0.0, "empty_output_count": 0, "invalid_output_count": 0, "timeout_count": 0, "by_model_delivery": [], "by_model_timing": [], "by_model_stability": []},
+                    "alias_matches": [],
+                    "unmapped_models": [],
+                })
+            with Ledger(paths["db"], read_only=True) as ledger:
+                return _emit(ledger.summarize_sampling_health(available_models=avail or None))
+
+        if args.command == "models":
+            avail_rank = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else []
+            if not paths["db"].exists():
+                if args.rank:
+                    return _emit(_build_model_rankings(
+                        profiles={},
+                        health={},
+                        pricing=policy.get("pricing") or {},
+                        available_models=avail_rank,
+                        ref_input_tokens=args.input_tokens,
+                        ref_output_tokens=args.output_tokens,
+                    ))
                 return _emit({"models": {}})
             with Ledger(paths["db"], read_only=True) as ledger:
                 cfg = policy["tunable"]
@@ -806,23 +1081,70 @@ def main(argv: Optional[List[str]] = None) -> int:
                     cfg.get("drift_window_size", 10), cfg.get("drift_drop_threshold", 0.25),
                     include_observations=True,
                 )
+                delivery_by_model: Dict[str, Dict[str, Any]] = {}
+                if args.health:
+                    delivery_by_model = {
+                        row["model_id"]: {
+                            "count": row["count"],
+                            "observation_count": row["observation_count"],
+                            "observation_coverage": row["observation_coverage"],
+                            "empty_output_count": row["empty_output_count"],
+                            "invalid_output_count": row["invalid_output_count"],
+                            "delivery_issue_count": row["delivery_issue_count"],
+                            "delivery_issue_rate": row["delivery_issue_rate"],
+                            "delivery_issue_rate_all": row["delivery_issue_rate_all"],
+                        }
+                        for row in ledger.summarize_experiences().get("by_model_delivery", [])
+                    }
+                if args.rank:
+                    health_summary = ledger.summarize_sampling_health(available_models=avail_rank or None)
+                    return _emit(_build_model_rankings(
+                        profiles=profiles,
+                        health=health_summary,
+                        pricing=policy.get("pricing") or {},
+                        available_models=avail_rank,
+                        ref_input_tokens=args.input_tokens,
+                        ref_output_tokens=args.output_tokens,
+                    ))
             if args.performance:
                 return _emit({"models": profiles})
+            default_delivery = {
+                "count": 0,
+                "observation_count": 0,
+                "observation_coverage": 0.0,
+                "empty_output_count": 0,
+                "invalid_output_count": 0,
+                "delivery_issue_count": 0,
+                "delivery_issue_rate": None,
+                "delivery_issue_rate_all": None,
+            }
             return _emit({"models": {mid: {
                 "calibration": p["calibration_status"],
                 "call_health": p["latency"]["health"],
                 "task_health": p["latency"]["task"]["health"],
                 "effective_task_ms": p["latency"]["task"]["effective_ms"],
-                **({"by_task_role": {k: v["health"] for k, v in p["latency_by_task_role"].items()}}
-                   if args.health else {}),
+                **({
+                    "by_task_role": {k: v["health"] for k, v in p["latency_by_task_role"].items()},
+                    "delivery": delivery_by_model.get(mid, dict(default_delivery)),
+                } if args.health else {}),
             } for mid, p in profiles.items()}})
 
-        # experience add must never bootstrap a ledger: require an initialized, healthy ledger first.
-        if args.command == "experience" and args.experience_cmd == "add" and authoritative_policy is None:
+        # experience add, sample record, and policy set-pricing must never bootstrap a ledger: require an initialized, healthy ledger first.
+        if (
+            (args.command == "experience" and args.experience_cmd == "add")
+            or (args.command == "sample" and args.sample_cmd == "record")
+            or (args.command == "policy" and args.policy_cmd == "set-pricing")
+        ) and authoritative_policy is None:
+            if args.command == "experience":
+                action_label = "recording experiences"
+            elif args.command == "sample":
+                action_label = "recording samples"
+            else:
+                action_label = "updating pricing"
             out = {
                 "error": "PolicyError" if authoritative_error else "LedgerNotInitialized",
                 "message": authoritative_error
-                or "Ledger is not initialized; run 'car init' before recording experiences.",
+                or f"Ledger is not initialized; run 'car init' before {action_label}.",
                 "db_path": str(paths["db"]),
                 "ledger_exists": paths["db"].exists(),
             }
@@ -1180,6 +1502,26 @@ def main(argv: Optional[List[str]] = None) -> int:
                         reason=args.reason,
                     )
                     return _emit({"status": "rolled_back", "active_version": restored["version"]})
+                if args.policy_cmd == "set-pricing":
+                    pricing_payload = _load_json_arg(args.pricing)
+                    updated = update_policy_pricing(
+                        ledger,
+                        pricing=pricing_payload,
+                        new_version=args.version,
+                        active_path=paths["active_policy"],
+                        snapshots_dir=paths["snapshots"],
+                        description=args.description,
+                        merge=args.merge,
+                    )
+                    return _emit(
+                        {
+                            "status": "active",
+                            "version": updated["version"],
+                            "parent_version": updated["parent_version"],
+                            "pricing_version": updated["pricing"].get("version"),
+                            "model_count": len(updated["pricing"].get("models", {})),
+                        }
+                    )
 
             if args.command == "replay":
                 baseline_pol = _resolve_policy_ref(args.baseline, ledger, policy)
@@ -1338,6 +1680,26 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             if args.command == "export-audit":
                 return _emit({"events": ledger.list_audit_events(args.limit)})
+
+            if args.command == "sample" and args.sample_cmd == "record":
+                payload = _load_json_arg(args.input)
+                if not isinstance(payload, dict) or not isinstance(payload.get("task"), dict):
+                    return _emit(
+                        {"error": "ValueError", "message": "sample record input must be a JSON object with a 'task' dict"},
+                        2,
+                    )
+                try:
+                    result = ledger.record_sample(
+                        task=payload["task"],
+                        attempts=payload.get("attempts"),
+                        outcome=payload.get("outcome"),
+                        attributions=payload.get("attributions"),
+                        policy_version=policy["version"],
+                        system_mode=policy["system_mode"],
+                    )
+                except ValueError as exc:
+                    return _emit({"error": "ValueError", "message": str(exc)}, 2)
+                return _emit(result)
 
             if args.command == "experience":
                 if args.experience_cmd == "add":

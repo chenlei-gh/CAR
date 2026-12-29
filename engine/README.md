@@ -150,7 +150,8 @@ PYTHONPATH=src python3 -m cost_aware_router.cli recover
 PYTHONPATH=src python3 -m cost_aware_router.cli migrate --dry-run
 PYTHONPATH=src python3 -m cost_aware_router.cli migrate
 
-# 轻量经验记录：--event-id 为必填 32 位小写十六进制随机 ID，每个工作项一个、重试复用；无自由文本、无费用推测
+# 轻量经验记录：--event-id 为必填 32 位小写十六进制随机 ID。
+# 失败尝试与最终结果必须使用各自的 event_id（仅在重试同一笔写入命令时复用原 ID）；无自由文本、无费用推测
 # 生成 ID：python3 -c "import secrets;print(secrets.token_hex(16))"
 PYTHONPATH=src python3 -m cost_aware_router.cli experience add \
   --event-id 0123456789abcdef0123456789abcdef \
@@ -159,17 +160,26 @@ PYTHONPATH=src python3 -m cost_aware_router.cli experience add \
 PYTHONPATH=src python3 -m cost_aware_router.cli experience add \
   --event-id ffffffffffffffffffffffffffffffff \
   --task-class research --role researcher --model '非线/minimax-m4' --verification partial
-# 未执行 car init 的数据目录：add 拒绝写入（退出码 2），summary 返回空计数，均不创建账本
+# 未执行 car init 的数据目录：add / sample record 拒绝写入（退出码 2），summary / health 返回空计数，均不创建账本
 # 按模型 / 任务类别 / 角色 / 验证结果聚合计数（相同维度不同事件各自累计）
 PYTHONPATH=src python3 -m cost_aware_router.cli experience summary
 ```
 
+## 采样闭环、健康诊断与分维度排行
+
+为解决“日常轻量经验不进入正式质量归因、失败尝试被成功覆盖”的问题，引擎新增三项命令（全部复用既有表结构，无需迁移）：
+
+- `car sample record --input sample.json`：单事务写入 `tasks`（工作项；重放不覆盖已有预算/排除/探索/元数据，且拒绝冲突 `task_class`）、`calls`（每次独立尝试，含 `empty_output`/`invalid_output`/`timeout` 失败重试；重放可补齐原 `NULL` 的 `latency_ms` 并计入 `calls_enriched`，拒绝成本/token/协议冲突）、可选 `outcomes`（严格校验可选布尔字段且拒绝从可信验证降级为不可信）以及**严格门控**的 `attributions`。只有 `verification_type` 为 `deterministic` 或 `human`、带非空 `evidence_ref`、`model_id != 'unknown'` 且 `contribution != 'unknown'` 时才写入正式归因，其余跳过并在响应 `attributions_skipped_reasons` 中说明原因。`latency_ms`（或 ISO-8601 `started_at`+`ended_at`）必须带 `duration_source`（`end_to_end`/`host`/`manual`），拒绝 `is_batch_shared=true`。
+- `car sampling health --models 'p/a,p/b'`：基于已登记记录统计模型覆盖率、工作项状态、尝试数（`status` 与账本词表一致，如 `completed`/`failed`/`timeout`/`skipped`/`unknown`/`error`/`rejected_before_send`/`failed_unbilled_confirmed`）、耗时覆盖率、空返回/无效输出/超时、可信归因数（与写入门控一致校验 `deterministic`/`human`、非空 `evidence_ref`、`model_id != 'unknown'` 与 `contribution != 'unknown'`）、未归因原因分布、历史轻量经验概览（含 `by_model_timing` 与去重后的 `by_model_stability`）、别名提示 `alias_matches` 及未映射模型 `unmapped_models`（不静默删除前缀或合并歧义模型；不冒充宿主全量调用覆盖率）。
+- `car models --rank --models 'p/a,p/b' [--input-tokens 20000 --output-tokens 4000]`：展示**全部**候选/已观测/已定价模型的六维视图（价格、速度、稳定性、质量贝叶斯均值、性价比、分任务类型）与 `pareto_price_quality` 前沿；缺失数据的维度明确标记 `insufficient_data` 与 `null`，不隐藏模型、不填零分。
+
 ## 耗时观测和影子调度
 
-`experience add` 可选 `--duration-ms 42000 --duration-source end_to_end`（正整数，来源 `host`、`manual` 或 `end_to_end`，成对提供）、`--timeout`、`--retry-count`、`--complexity`、`--context-bucket`、`--error-kind` 和 `--verification-source`。只记录可核实数据，不将并行批次耗时分摊给子代理。同一事件可补充缺失字段，已有值冲突会拒绝。可写打开时幂等创建 `experience_observations` 附表，旧主键升级仍须先备份迁移。`experience summary` 增加 `by_model_timing`。
+`experience add` 可选 `--duration-ms 42000 --duration-source end_to_end`（正整数，来源 `host`、`manual` 或 `end_to_end`，成对提供）、`--timeout`、`--retry-count`、`--complexity`、`--context-bucket`、`--error-kind`（含 `empty_output`、`invalid_output` 等）和 `--verification-source`。只记录可核实数据，不将并行批次耗时分摊给子代理。同一事件可补充缺失字段，已有值冲突会拒绝。可写打开时幂等创建 `experience_observations` 附表，旧主键升级仍须先备份迁移。`experience summary` 增加 `by_model_timing` 与 `by_model_delivery`（按模型汇总空返回/无效输出计数、`observation_coverage`、以已观测记录为分母的 `delivery_issue_rate` 以及仅供对照的 `delivery_issue_rate_all`）。
 
-- `car models` / `car models --health` / `car models --performance`：只读历史摘要、按任务角色的健康度或详细画像，不是实时供应商状态。单次调用和端到端任务分别统计；小样本回退，未计时不是零耗时。轻量 pass 不计入质量校准。
-- `car route --input '{"task_id":"demo","task_class":"research","independent_subtasks":2}' --models 'p/a,p/b' --explain`：示例 ID 仅用于离线比较。`phase_plan.scheduler` 对照基线和候选；`--explain` 展示逐角色候选分项。串行阶段累加，已确认并行阶段取最长时间。搜索有界，不保证任意规模全局最优。`cascade_plan` 不触发调用，也不替代预算检查。
+- `car models` / `car models --health` / `car models --performance` / `car models --rank`：只读历史摘要、按任务角色的健康度、详细画像或全量分维度排行，不是实时供应商状态。单次调用和端到端任务分别统计；小样本回退，未计时不是零耗时。轻量 pass 不计入质量校准。`--health` 附带各模型的 `delivery` 计数（仅观测提示，不污染质量校准、不单次熔断）；非 `--health` 视图不再额外计算经验摘要。
+- `car route --input '{"task_id":"demo","task_class":"research","independent_subtasks":2}' --models 'p/a,p/b' --explain`：示例 ID 仅用于离线比较。`phase_plan.scheduler` 对照基线和候选；`--explain` 展示逐角色候选分项（含 `cost_source`：`avg_cost_usd` 实测均值优先，缺失时回退至 `pricing.models` 的 `pricing_prior` 参考先验，未配置时为 `unknown_fallback`）。串行阶段累加，已确认并行阶段取最长时间。搜索有界，不保证任意规模全局最优。`cascade_plan` 仅认实测 `avg_cost_usd`，不触发调用，也不替代预算检查。
+- `car policy set-pricing --version v2-pricing --pricing pricing.json`：显式人工更新本机定价表（可选 `--merge` 合并已有模型）。严格保留 `frozen_guardrails`、`tunable` 与 `system_mode`，自动存档旧版本快照并原子同步 SQLite 与 `active.json`，可随时通过 `car policy rollback` 回退；自动演化提案仍禁止修改定价。
 - `tunable.scheduler_mode` 支持 `off`、`shadow`（含旧策略缺省）、`active`。`shadow` 不替换正式选择；只有经策略流程启用 `active` 且 `system_mode` 为 `assist` 或 `adaptive` 才使用新指派。无完整合格组合时阻断。回退可恢复旧策略或设为 `off`。`slo_seconds` 是任务类到软目标秒数的映射，未配置项默认 90 秒，不中断宿主。`cascade_enabled` 控制级联建议。Thompson 探索默认关闭，需 `adaptive`、`thompson_enabled=true`、低风险可逆且通过探索率门控。不要将影子计划或预算阻断时的候选用于执行。
 
 ## 运行测试

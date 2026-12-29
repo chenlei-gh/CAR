@@ -69,7 +69,7 @@ EVIDENCE_PRIORITY_RANK: Dict[str, int] = {
     "P6": 6,
 }
 COMPLIANCE_LAYERS = ("structural", "citation", "semantic")
-POLICY_STATUSES = ("draft", "validated", "shadow", "active", "rolled_back", "rejected")
+POLICY_STATUSES = ("draft", "validated", "shadow", "active", "superseded", "rolled_back", "rejected")
 INVENTORY_STATUSES = ("available", "configured_unverified", "unavailable", "unknown")
 
 

@@ -65,6 +65,8 @@ DEFAULT_SLO_SECONDS = 90.0
 DEFAULT_UNKNOWN_LATENCY_MS = 30000.0
 DEFAULT_SHRINK_STRENGTH = 4.0
 DEFAULT_UNKNOWN_COST_PENALTY_USD = 0.25
+DEFAULT_REFERENCE_INPUT_TOKENS = 20_000
+DEFAULT_REFERENCE_OUTPUT_TOKENS = 4_000
 DEFAULT_BEAM_WIDTH = 3
 DEFAULT_PARALLEL_ENUM_ROLES = 3
 DEFAULT_PARALLEL_CANDIDATES_PER_ROLE = 10
@@ -322,14 +324,53 @@ def _resolve_quality(
     }
 
 
+def _estimate_pricing_prior_usd(
+    pricing: Any,
+    model_id: str,
+    task: Any,
+) -> Optional[float]:
+    """Derive a deterministic reference per-call USD prior from policy pricing.
+
+    Used only when empirical ``avg_cost_usd`` is absent; never treated as billed cost
+    and never accepted as empirical cost for advisory cascade savings.
+    """
+    if not isinstance(pricing, Mapping):
+        return None
+    models = pricing.get("models")
+    if not isinstance(models, Mapping):
+        return None
+    entry = models.get(model_id)
+    if not isinstance(entry, Mapping):
+        return None
+    in_rate = _non_negative_float(entry.get("input_per_1m_usd"), None)
+    out_rate = _non_negative_float(entry.get("output_per_1m_usd"), None)
+    if in_rate is None or out_rate is None:
+        return None
+    raw_in_tok = _field(task, "max_input_tokens_per_call", None)
+    raw_out_tok = _field(task, "max_output_tokens_per_call", None)
+    if (
+        isinstance(raw_in_tok, int) and not isinstance(raw_in_tok, bool) and raw_in_tok >= 0
+        and isinstance(raw_out_tok, int) and not isinstance(raw_out_tok, bool) and raw_out_tok >= 0
+    ):
+        in_tokens = raw_in_tok
+        out_tokens = raw_out_tok
+    else:
+        in_tokens = DEFAULT_REFERENCE_INPUT_TOKENS
+        out_tokens = DEFAULT_REFERENCE_OUTPUT_TOKENS
+    return round(((in_tokens * in_rate) + (out_tokens * out_rate)) / 1_000_000.0, 8)
+
+
 def _resolve_cost(
     profile: Any,
     fallback_usd: float,
+    pricing_prior_usd: Optional[float] = None,
 ) -> Dict[str, Any]:
     if isinstance(profile, Mapping):
         raw = _non_negative_float(profile.get("avg_cost_usd"), None)
         if raw is not None:
             return {"usd": float(raw), "source": "avg_cost_usd", "unknown": False}
+    if pricing_prior_usd is not None:
+        return {"usd": float(pricing_prior_usd), "source": "pricing_prior", "unknown": False}
     return {"usd": float(fallback_usd), "source": "unknown_fallback", "unknown": True}
 
 
@@ -716,14 +757,20 @@ def plan_assignment(
             f"exploration_rate={exploration_rate}); low-risk reversible adaptive task only."
         )
 
-    # Known-cost conservative fallback (median of known avg costs across candidates).
-    known_costs: List[float] = []
+    # Known-cost conservative fallback (median of empirical avg costs, or pricing priors when cold-start).
+    pricing = policy.get("pricing", {}) if isinstance(policy, Mapping) else {}
+    pricing_priors: Dict[str, float] = {}
+    known_empirical_costs: List[float] = []
     for c in candidates_list:
         prof = profiles_map.get(c)
         if isinstance(prof, Mapping):
             val = _non_negative_float(prof.get("avg_cost_usd"), None)
             if val is not None:
-                known_costs.append(val)
+                known_empirical_costs.append(val)
+        prior_val = _estimate_pricing_prior_usd(pricing, c, task)
+        if prior_val is not None:
+            pricing_priors[c] = prior_val
+    known_costs = known_empirical_costs or list(pricing_priors.values())
     if known_costs:
         median_cost = percentile(known_costs, 50.0)
         unknown_cost_fallback = float(median_cost) if median_cost is not None else DEFAULT_UNKNOWN_COST_PENALTY_USD
@@ -750,7 +797,11 @@ def plan_assignment(
                 shrink_k=shrink_k,
             )
             latency = _resolve_latency(prof, task_class, role)
-            cost = _resolve_cost(prof, unknown_cost_fallback)
+            cost = _resolve_cost(
+                prof,
+                unknown_cost_fallback,
+                pricing_prior_usd=pricing_priors.get(model_id),
+            )
             violation_raw = None
             if isinstance(prof, Mapping):
                 violation_raw = _non_negative_float(prof.get("protocol_violation_rate"), None)
@@ -971,6 +1022,7 @@ def plan_assignment(
                 "latency_source": orec["latency"]["source"],
                 "latency_health": orec["latency"]["health"],
                 "cost_usd": _round(orec["cost"]["usd"]),
+                "cost_source": orec["cost"]["source"],
                 "cost_normalized": _round(orec["cost"]["normalized"]),
                 "risk_normalized": _round(orec["risk_normalized"]),
                 "selected": m == chosen,
@@ -1221,7 +1273,10 @@ def _build_cascade_plan(
     if not escalation_pool:
         return _withheld("no stronger calibrated escalation model with sufficient evidence")
 
-    if primary_rec["cost"]["unknown"] or primary_rec["latency"]["unknown"]:
+    def _has_empirical_cost(rec: Dict[str, Any]) -> bool:
+        return (not rec["cost"]["unknown"]) and rec["cost"].get("source") == "avg_cost_usd"
+
+    if (not _has_empirical_cost(primary_rec)) or primary_rec["latency"]["unknown"]:
         return _withheld(f"primary model '{primary_model}' lacks credible cost or latency data")
 
     def _esc_key(m: str) -> Tuple[float, float, str]:
@@ -1238,7 +1293,7 @@ def _build_cascade_plan(
         return _withheld(
             f"no escalation model with higher shrunk quality than primary '{primary_model}'"
         )
-    if escalation_rec["cost"]["unknown"] or escalation_rec["latency"]["unknown"]:
+    if (not _has_empirical_cost(escalation_rec)) or escalation_rec["latency"]["unknown"]:
         return _withheld(f"escalation model '{escalation_model}' lacks credible cost or latency data")
 
     # Verification cost: prefer an already-assigned verification role, else cheapest calibrated model.
@@ -1253,7 +1308,7 @@ def _build_cascade_plan(
     if verification_role_idx is not None and choices.get(verification_role_idx) is not None:
         verification_model = choices[verification_role_idx]
         vrec = records_by_role[verification_role_idx][verification_model]
-        if vrec["cost"]["unknown"] or vrec["latency"]["unknown"]:
+        if (not _has_empirical_cost(vrec)) or vrec["latency"]["unknown"]:
             return _withheld(
                 f"verification model '{verification_model}' lacks credible cost or latency data"
             )
@@ -1265,7 +1320,7 @@ def _build_cascade_plan(
             for ri in range(len(roles))
             for m, rec in records_by_role[ri].items()
             if (m not in excluded_by_role[ri]) and rec["quality"]["samples"] >= min_samples
-            and not rec["quality"]["uncalibrated"] and not rec["cost"]["unknown"]
+            and not rec["quality"]["uncalibrated"] and _has_empirical_cost(rec)
         ]
         if calibrated_costs:
             verification_cost = min(calibrated_costs)

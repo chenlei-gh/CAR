@@ -22,7 +22,8 @@ Produce **one** clear, evidence-backed recommendation or verified change — nev
 7. **Reuse sessions properly.** Use `session_id` to continue cross-examination or tight follow-ups, and **never** pass `model` together with `session_id`.
 8. **Arbitrate by evidence, not votes.** Deduplicate same-source claims. Prioritize P0–P3 evidence and falsifying minority counter-examples over repeated P6 opinions.
 9. **Prefer actionable convergence.** If competing options share the same safe, reversible next step, recommend that step and preserve unresolved strategic disagreement with a re-evaluation trigger.
-10. **Record verified outcomes.** When the local engine is enabled, log structured metadata (never secrets or unapproved source snapshots) and keep unverified outcomes marked `unverified` and unavailable costs marked `unknown`.
+10. **Record verified outcomes.** When the local engine is enabled, prefer `car sample record` to log the work item, every attempt (failures/timeouts/retries separately), outcome, and strictly gated attributions (`deterministic`/`human` + non-empty `evidence_ref` only). Never erase a failed attempt with a later success or promote unverified outcomes into quality calibration.
+11. **Centralized multi-level decomposition (depth = 1).** Accept structured `subtasks` proposals from subagents whose slice proves oversized; verify disjoint write scopes, dependencies, budget, and concurrency (default max 3 active at once), then dispatch sibling subagents in batches. Never allow recursive sub-delegation.
 
 ## Proactive Split & Recovery
 

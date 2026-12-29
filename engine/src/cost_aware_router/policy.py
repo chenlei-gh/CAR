@@ -235,9 +235,78 @@ def validate_policy(policy: Dict[str, Any]) -> List[str]:
             errors.append(f"{forbidden_tunable} belongs in frozen_guardrails and may not appear in tunable")
 
     pricing = policy.get("pricing")
-    if not isinstance(pricing, dict) or "models" not in pricing or not isinstance(pricing["models"], dict):
-        errors.append("pricing must be an object with a 'models' dict")
+    errors.extend(validate_pricing(pricing, require_configured=False))
 
+    return errors
+
+
+_PRICING_RATE_FIELDS = (
+    "input_per_1m_usd",
+    "output_per_1m_usd",
+    "reasoning_per_1m_usd",
+    "cache_read_per_1m_usd",
+    "cache_write_per_1m_usd",
+)
+
+
+def _is_valid_non_negative_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and float(value) >= 0.0
+    )
+
+
+def validate_pricing(pricing: Any, *, require_configured: bool = False) -> List[str]:
+    """Validate a policy pricing block.
+
+    When ``require_configured=True`` (used by manual ``car policy set-pricing``),
+    requires a non-empty pricing version (not ``'unset'``), at least one model entry,
+    and valid non-negative ``input_per_1m_usd`` / ``output_per_1m_usd`` per model.
+    """
+    errors: List[str] = []
+    if not isinstance(pricing, dict) or "models" not in pricing or not isinstance(pricing["models"], dict):
+        return ["pricing must be an object with a 'models' dict"]
+
+    version = pricing.get("version")
+    if require_configured:
+        if not isinstance(version, str) or not version.strip() or version.strip() == "unset":
+            errors.append("pricing.version must be a non-empty string other than 'unset'")
+
+    fx = pricing.get("fx_rate_cny_per_usd")
+    if fx is not None:
+        if (
+            not isinstance(fx, (int, float))
+            or isinstance(fx, bool)
+            or not math.isfinite(float(fx))
+            or float(fx) <= 0.0
+        ):
+            errors.append("pricing.fx_rate_cny_per_usd must be a positive finite number")
+
+    models = pricing["models"]
+    if require_configured and not models:
+        errors.append("pricing.models must contain at least one model entry")
+
+    for model_id, entry in models.items():
+        if not isinstance(model_id, str) or not model_id.strip():
+            errors.append("pricing.models keys must be non-empty strings")
+            continue
+        if not isinstance(entry, dict):
+            errors.append(f"pricing.models['{model_id}'] must be an object")
+            continue
+        if require_configured:
+            for req in ("input_per_1m_usd", "output_per_1m_usd"):
+                if req not in entry or entry[req] is None:
+                    errors.append(
+                        f"pricing.models['{model_id}'] missing required '{req}' (must be a non-negative finite number)"
+                    )
+        for rate_field in _PRICING_RATE_FIELDS:
+            if rate_field in entry and entry[rate_field] is not None:
+                if not _is_valid_non_negative_number(entry[rate_field]):
+                    errors.append(
+                        f"pricing.models['{model_id}'].{rate_field} must be a non-negative finite number"
+                    )
     return errors
 
 

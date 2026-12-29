@@ -398,6 +398,66 @@ class TestSchemaIsolation(unittest.TestCase):
                 with self.assertRaises(sqlite3.OperationalError):
                     _record(ledger, EV_2)
 
+    def test_delivery_error_kinds_summary_and_legacy_ro_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "ledger.sqlite3"
+            with Ledger(db) as ledger:
+                ledger.record_experience(EV_1, "complex_bugfix", "reviewer", "非线/gemini-4-neon", "pass")
+                ledger.record_experience(
+                    EV_2,
+                    "complex_bugfix",
+                    "reviewer",
+                    "非线/gemini-4-neon",
+                    "fail",
+                    error_kind="empty_output",
+                )
+                ledger.record_experience(
+                    "cccccccccccccccccccccccccccccccc",
+                    "complex_bugfix",
+                    "reviewer",
+                    "非线/gemini-4-neon",
+                    "fail",
+                    error_kind="invalid_output",
+                )
+                # Conflict on existing error_kind must raise ValueError
+                with self.assertRaises(ValueError):
+                    ledger.record_experience(
+                        EV_2,
+                        "complex_bugfix",
+                        "reviewer",
+                        "非线/gemini-4-neon",
+                        "fail",
+                        error_kind="timeout",
+                    )
+                summary = ledger.summarize_experiences()
+                self.assertEqual(
+                    summary["by_model_delivery"],
+                    [
+                        {
+                            "model_id": "非线/gemini-4-neon",
+                            "provider": "非线",
+                            "count": 3,
+                            "observation_count": 2,
+                            "observation_coverage": 0.6667,
+                            "empty_output_count": 1,
+                            "invalid_output_count": 1,
+                            "delivery_issue_count": 2,
+                            "delivery_issue_rate": 1.0,
+                            "delivery_issue_rate_all": 0.6667,
+                        }
+                    ],
+                )
+
+            # Drop side table and verify read-only summary reports empty by_model_delivery cleanly
+            conn = sqlite3.connect(str(db))
+            try:
+                conn.execute("DROP TABLE experience_observations")
+                conn.commit()
+            finally:
+                conn.close()
+            with Ledger(db, read_only=True) as ledger:
+                self.assertEqual(ledger.summarize_experiences()["by_model_delivery"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
