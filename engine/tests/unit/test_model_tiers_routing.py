@@ -12,7 +12,12 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from cost_aware_router.models import TaskSpec
-from cost_aware_router.policy import load_default_policy, validate_model_tiers, validate_policy
+from cost_aware_router.policy import (
+    build_candidate_policy,
+    load_default_policy,
+    validate_model_tiers,
+    validate_policy,
+)
 from cost_aware_router.routing import _role_mode_weights, route_task
 
 
@@ -35,6 +40,14 @@ class TestModelTiersRouting(unittest.TestCase):
         legacy = copy.deepcopy(base)
         legacy["tunable"].pop("model_tiers", None)
         self.assertEqual(validate_policy(legacy), [])
+
+        cand = build_candidate_policy(
+            legacy,
+            new_version="v-cand-tiers",
+            tunable_updates={"model_tiers": {"flagship": ["m1"], "balanced": [], "fast": ["m2"]}},
+            description="add tiers to legacy policy",
+        )
+        self.assertEqual(cand["tunable"]["model_tiers"]["flagship"], ["m1"])
 
         self.assertTrue(validate_model_tiers("not-a-dict"))
         self.assertTrue(validate_model_tiers({"ultra": ["m1"]}))

@@ -57,6 +57,7 @@ OPTIONAL_TUNABLE_KEYS = (
     "scheduler_mode", "thompson_enabled", "slo_seconds", "cascade_enabled",
     "parallel_phase_planning_enabled",
     "max_parallel_workers_per_task",
+    "model_tiers",
 )
 
 
