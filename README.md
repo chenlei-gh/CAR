@@ -21,7 +21,7 @@ cost-aware-router/
 │   ├── multi-agent.md            # 并行工具 vs 子代理、共享资源冲突检测与证据仲裁
 │   └── zed-runtime.md            # Zed 工具接口规范、已知边界与安装位置
 ├── evaluations/
-│   ├── routing-cases.md          # R01–R30 路由行为回归测试案例
+│   ├── routing-cases.md          # R01–R32 路由行为回归测试案例
 │   └── evaluation-metrics.md     # 效果评价指标、会话日志模板与 P2 演进前提
 ├── agents/                       # 6 个可按需加载、通过 Zed 原生 spawn_agent 实例化的角色规范
 │   ├── orchestrator.md
@@ -144,12 +144,28 @@ cost-aware-router/
 
 - **Fast Path**：仅当任务简单、低风险、可逆、上下文充分、无需独立验证且用户未要求路由/协作/预算/账本时直接执行。普通并行查询无需派代理，不跑无关全测或引擎自检。
 - **隐式路由**：复杂任务、模型选型、成本优化、能力不足或准备拆分独立子任务、调用 `spawn_agent` 时先加载 `cost-aware-router`。初步定界后、广泛探索前明确直接做、委派或阻塞及原因。连续两轮无新证据或重复读取时调整策略；压缩后恢复权限、分工、模型、会话、验证状态和事件 ID，避免重复派发。
-- **选模与展示**：新委派前用 `list_agents_and_models`，会话内复用有效清单。按角色、可靠性和已知成本选择原生精确 ID，独立审查优先考虑互补模型，不凑数量。显式传 `model`，`label` 用 `[请求模型 ID · 角色] 任务`；仅允许的默认回退用 `[默认模型·未确认]`，不得静默替换指定模型。续用 `session_id` 不传 `model`。完成时报告请求模型、分工和验证，不冒充实际计费信息。
+- **选模与展示**：新委派前用 `list_agents_and_models`，会话内复用有效清单。按角色、可靠性和已知成本选择原生精确 ID，独立审查优先考虑互补模型，不凑数量。显式传 `model`，`label` 用 `任务 · 模型`，并行时加稳定序号，如 `01 修复上传 · glm-5.4`；仅允许的默认回退用 `默认未确认`，不得静默替换指定模型。续用 `session_id` 不传 `model`。完成时报告请求模型、分工和验证，不冒充实际计费信息。
 - **轻量经验**：允许在已初始化的本地账本记录复杂委派的最终验证结果。主代理按 Skill 串行执行 `car experience add`，重试复用事件 ID；只读、禁记、已走完整记账流程时跳过。不存原文、代码、密钥或费用；`car experience summary` 仅供统计，不替代预算控制。
 - 涉及重大分歧、高影响或难逆决策、互斥架构权衡且廉价工具无法直接验证时，使用 `multi-model-deliberation`。
 - 需要在 Zed 原生对话中协同多角色（`orchestrator`/`executor`/`researcher`/`reviewer`/`critic`/`verifier`）并结合本地 SQLite 账本、预算预留或审议状态机时，使用 `native-multi-agent`，并通过 `car` CLI（`~/.local/toolchains/bin/car`）执行受控校验；角色定义位于 `~/.agents/skills/cost-aware-router/agents/`，引擎位于 `~/.agents/skills/cost-aware-router/engine/`。
 - 本地 `car` 账本仅严格约束经 CLI/实验运行器处理的受控调用；对 Zed 原生对话直接发起的模型调用仅为建议性约束，不得宣称已拦截宿主账单或切换主代理模型。
 ```
+
+### Zed 调用展示（示例，并非运行记录）
+
+原生任务标签只显示稳定信息，运行指示交给 Zed。单任务省略编号；并行时按工作项编号，重试沿用原编号。
+
+```text
+01 修复上传 · glm-5.4
+02 审查契约 · minimax-m4
+```
+
+**已验证 1/2 · 阻塞 1**
+
+- **! 阻塞** · 02 审查契约 · 缺少接口定义
+- **✓ 已验证** · 01 修复上传 · 上传测试通过
+
+请求模型：01 执行 `nonelinear/glm-5.4`；02 审查 `非线/minimax-m4`。
 
 ### 升级与回滚
 
@@ -170,4 +186,4 @@ cost-aware-router/
 
 ## 验证说明
 
-`evaluations/routing-cases.md` 中的 R01–R30 是用于人工审查与回归验证的行为测试案例，**不是**已运行的模型性能基准结果。修改 Skill 后可按该清单逐项核查路由行为是否回退。
+`evaluations/routing-cases.md` 中的 R01–R32 是用于人工审查与回归验证的行为测试案例，**不是**已运行的模型性能基准结果。修改 Skill 后可按该清单逐项核查路由行为是否回退。

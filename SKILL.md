@@ -120,9 +120,11 @@ When running inside Zed (see `references/zed-runtime.md` for details):
 - Before fresh delegation or explicit model selection call `list_agents_and_models`; reuse a valid result within this session. Refresh after configuration changes, stale/absent inventory or selection failure.
 - For `spawn_agent`, pass only exact `models[].id` values from the native Zed agent entry (`is_native: true`).
 - Compare authorized candidates by role, evidence, constraints and known total cost. Prefer complementary models for independent review when useful, not diversity quotas. Briefly explain same-model reuse across roles. Pin even a selected default. Omit only for explicitly requested inheritance or permitted fallback when discovery fails; never silently substitute a requested model.
-- Set `label` to `[model ID · role] task` using the exact requested ID, or `[默认模型·未确认] task` for unknown inheritance. On resume retain the original identity if known. Keep labels outside blind review prompts. Report role, requested ID, work and verification at completion; distinguish requests from confirmed runtime identity.
-- Reuse `session_id` for related follow-ups, and **never** combine `session_id` with `model`.
-- Never claim to have switched the parent agent's active model, intercepted hidden model calls, or read exact billing telemetry unless the host explicitly exposes those controls.
+### Dispatch display
+
+- Use a plain, single-line `label`: `任务 · 模型` for one item, `01 任务 · 模型` for a batch. Example: `01 修复上传 · glm-5.4`. Put the distinguishing action first (aim for 4–8 Chinese characters). Keep the same number on retries and after compaction; number work items, not calls. No brackets, paths, Markdown, spinners or status inside labels.
+- Display the requested native model name without the provider when unique. Disambiguate collisions with the provider; use `默认未确认` for unknown inheritance. Preserve version and variant. Never shorten the actual `model` argument or ledger ID. Keep labels out of blind prompts.
+- Report a single item inline. For a batch, summarize once: **已验证 1/2 · 阻塞 1** then one line per item, blockers first: `! 阻塞 · 02 接口审查 · 缺少契约`. Use `✓ 已验证` only with passing checks, `○ 待验证` for unchecked returns, `◐ 部分通过`, `× 失败` or `! 阻塞` with a reason. Count distinct work items, not retries. Give role and exact requested ID once per mapping below the results, not as proof of runtime identity. No simulated progress or repeated dashboards.
 
 ## Lightweight local feedback
 
