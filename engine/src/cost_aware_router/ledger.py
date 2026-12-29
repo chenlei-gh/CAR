@@ -36,7 +36,35 @@ from .models import (
     EvidenceItem,
     utc_now_iso,
 )
+
 from .statistics import units_to_usd, usd_to_units
+
+# --- Optional experience observation dimensions (stored in a side table) ---
+
+# Duration measurements are only meaningful together with how they were measured, so the
+# source is mandatory whenever duration_ms is provided.
+EXPERIENCE_DURATION_SOURCES = ("end_to_end", "host", "manual")
+# Reuses the ledger's verification vocabulary so experience rows can be joined against
+# outcomes without a translation layer.
+EXPERIENCE_VERIFICATION_SOURCES = VERIFICATION_TYPES
+EXPERIENCE_COMPLEXITY_LEVELS = ("low", "medium", "high")
+EXPERIENCE_ERROR_KINDS = (
+    "timeout",
+    "rate_limit",
+    "context_overflow",
+    "tool_failure",
+    "protocol_violation",
+    "quality_failure",
+    "provider_error",
+    "other",
+)
+EXPERIENCE_CONTEXT_BUCKETS = ("small", "medium", "large", "xlarge")
+
+def provider_for_model_id(model_id: str) -> str:
+    prefix, separator, _ = model_id.partition("/")
+    return prefix if separator and prefix else "unknown"
+
+
 
 SCHEMA_VERSION = 2
 
@@ -273,6 +301,23 @@ CREATE TABLE IF NOT EXISTS experiences (
     verification TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+"""
+
+# Never attach a foreign key to a legacy table before its primary key is migrated.
+OBSERVATIONS_SQL = """
+CREATE TABLE IF NOT EXISTS experience_observations (
+    event_id TEXT PRIMARY KEY,
+    duration_ms INTEGER,
+    duration_source TEXT,
+    timeout INTEGER,
+    retry_count INTEGER,
+    complexity TEXT,
+    verification_source TEXT,
+    error_kind TEXT,
+    context_bucket TEXT,
+    FOREIGN KEY(event_id) REFERENCES experiences(event_id)
+);
 """
 
 EVENT_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
@@ -292,6 +337,16 @@ LEGACY_EXPERIENCES_COLUMNS = (
     "model_id",
     "verification",
     "created_at",
+)
+EXPERIENCE_OBSERVATION_COLUMNS = (
+    "duration_ms",
+    "duration_source",
+    "timeout",
+    "retry_count",
+    "complexity",
+    "verification_source",
+    "error_kind",
+    "context_bucket",
 )
 
 
@@ -498,6 +553,8 @@ class Ledger:
             str(r["name"])
             for r in self._conn.execute("PRAGMA table_info(experiences);").fetchall()
         }
+        if "event_id" in exp_cols:
+            self._conn.execute(OBSERVATIONS_SQL)
         if "model_id" in exp_cols:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_experiences_model ON experiences(model_id);"
@@ -741,6 +798,7 @@ class Ledger:
                     rows_migrated += 1
                 self._conn.execute("DROP TABLE experiences;")
                 self._conn.execute("ALTER TABLE experiences__migrating RENAME TO experiences;")
+                self._conn.execute(OBSERVATIONS_SQL)
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_experiences_model ON experiences(model_id);"
                 )
@@ -2624,6 +2682,36 @@ class Ledger:
 
     # --- Lightweight experience observations (no budget / training-sample side effects) ---
 
+    def _experience_observations_table_exists(self) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='experience_observations'"
+            ).fetchone()
+            is not None
+        )
+
+    @staticmethod
+    def _observation_from_row(row: Optional[sqlite3.Row]) -> Dict[str, Any]:
+        """Flatten an observation row into public Python values (NULL stays None)."""
+        data: Dict[str, Any] = {col: None for col in EXPERIENCE_OBSERVATION_COLUMNS}
+        if row is None:
+            return data
+        for col in EXPERIENCE_OBSERVATION_COLUMNS:
+            data[col] = row[col]
+        if data["timeout"] is not None:
+            data["timeout"] = bool(data["timeout"])
+        return data
+
+    def _load_observation(self, event_id: str) -> Dict[str, Any]:
+        """Read the observation side row inside an open transaction; empty dict when absent."""
+        if not self._experience_observations_table_exists():
+            return self._observation_from_row(None)
+        row = self._conn.execute(
+            "SELECT * FROM experience_observations WHERE event_id = ?",
+            (event_id,),
+        ).fetchone()
+        return self._observation_from_row(row)
+
     def record_experience(
         self,
         event_id: str,
@@ -2631,12 +2719,24 @@ class Ledger:
         role: str,
         model_id: str,
         verification: str,
+        *,
+        duration_ms: Optional[int] = None,
+        duration_source: Optional[str] = None,
+        timeout: Optional[bool] = None,
+        retry_count: Optional[int] = None,
+        complexity: Optional[str] = None,
+        verification_source: Optional[str] = None,
+        error_kind: Optional[str] = None,
+        context_bucket: Optional[str] = None,
     ) -> bool:
         """Insert one experience observation keyed by caller-supplied `event_id`.
 
         Returns False when `event_id` already exists with identical dimensions (a retry).
-        Raises `ValueError` for a malformed event_id / model_id, or when `event_id` already
-        exists with different dimensions (a conflict that must never be silently accepted).
+        Raises `ValueError` for a malformed event_id / model_id / observation field, or when
+        `event_id` already exists with different dimensions (a conflict that must never be
+        silently accepted). Observation fields are optional and stored in a side table; on a
+        retry only the fields that are explicitly provided take part in the conflict check, so
+        a caller that predates these fields can still retry idempotently.
         Does not touch tasks, calls, outcomes, attributions, reservations, or audit events.
         """
         if not EVENT_ID_PATTERN.match(event_id):
@@ -2646,6 +2746,16 @@ class Ledger:
                 "model_id must be a Unicode alphanumeric ID (separators . _ : / - allowed, "
                 "max 128 chars) with no whitespace"
             )
+        observation = _validate_experience_observation(
+            duration_ms=duration_ms,
+            duration_source=duration_source,
+            timeout=timeout,
+            retry_count=retry_count,
+            complexity=complexity,
+            verification_source=verification_source,
+            error_kind=error_kind,
+            context_bucket=context_bucket,
+        )
         now = utc_now_iso()
         with self.transaction():
             exp_status = self.inspect_schema_compatibility()["tables"]["experiences"]["status"]
@@ -2673,6 +2783,44 @@ class Ledger:
                     raise ValueError(
                         f"Conflicting event_id '{event_id}' already exists with different dimensions"
                     )
+                stored = self._load_observation(event_id)
+                for col, value in observation.items():
+                    # Only a value that is already stored can conflict; a retry may fill in
+                    # fields that were unknown when the event was first recorded.
+                    if value is not None and stored[col] is not None and stored[col] != value:
+                        raise ValueError(
+                            f"Conflicting event_id '{event_id}' already exists with different {col}"
+                        )
+                if not any(value is not None for value in observation.values()):
+                    return False
+                self._conn.execute(
+                    """
+                    INSERT INTO experience_observations (
+                        event_id, duration_ms, duration_source, timeout, retry_count,
+                        complexity, verification_source, error_kind, context_bucket
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(event_id) DO UPDATE SET
+                        duration_ms = COALESCE(excluded.duration_ms, duration_ms),
+                        duration_source = COALESCE(excluded.duration_source, duration_source),
+                        timeout = COALESCE(excluded.timeout, timeout),
+                        retry_count = COALESCE(excluded.retry_count, retry_count),
+                        complexity = COALESCE(excluded.complexity, complexity),
+                        verification_source = COALESCE(excluded.verification_source, verification_source),
+                        error_kind = COALESCE(excluded.error_kind, error_kind),
+                        context_bucket = COALESCE(excluded.context_bucket, context_bucket)
+                    """,
+                    (
+                        event_id,
+                        observation["duration_ms"],
+                        observation["duration_source"],
+                        observation["timeout"],
+                        observation["retry_count"],
+                        observation["complexity"],
+                        observation["verification_source"],
+                        observation["error_kind"],
+                        observation["context_bucket"],
+                    ),
+                )
                 return False
             self._conn.execute(
                 """
@@ -2681,14 +2829,100 @@ class Ledger:
                 """,
                 (event_id, task_class, role, model_id, verification, now),
             )
+            if any(value is not None for value in observation.values()):
+                self._conn.execute(
+                    """
+                    INSERT INTO experience_observations (
+                        event_id, duration_ms, duration_source, timeout, retry_count,
+                        complexity, verification_source, error_kind, context_bucket
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event_id,
+                        observation["duration_ms"],
+                        observation["duration_source"],
+                        observation["timeout"],
+                        observation["retry_count"],
+                        observation["complexity"],
+                        observation["verification_source"],
+                        observation["error_kind"],
+                        observation["context_bucket"],
+                    ),
+                )
             return True
+
+    def list_experiences(self) -> List[Dict[str, Any]]:
+        """Return every experience as a flat dict with its optional observation fields.
+
+        Rows are ordered by `created_at` then `event_id` for stable output. Works on ledgers
+        that predate the observation side table (fields are then None) and on read-only handles.
+        Legacy `experience_key` ledgers cannot be flattened onto `event_id` and return [].
+        """
+        if not self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='experiences'"
+        ).fetchone():
+            return []
+        if self.inspect_schema_compatibility()["tables"]["experiences"]["status"] != "compatible":
+            return []
+        if not self._experience_observations_table_exists():
+            rows = self._conn.execute(
+                "SELECT * FROM experiences ORDER BY created_at ASC, event_id ASC"
+            ).fetchall()
+            return [
+                {
+                    "event_id": r["event_id"],
+                    "task_class": r["task_class"],
+                    "role": r["role"],
+                    "model_id": r["model_id"],
+                    "verification": r["verification"],
+                    "created_at": r["created_at"],
+                    "provider": provider_for_model_id(str(r["model_id"])),
+                    **self._observation_from_row(None),
+                }
+                for r in rows
+            ]
+        rows = self._conn.execute(
+            """
+            SELECT e.event_id, e.task_class, e.role, e.model_id, e.verification, e.created_at,
+                   o.duration_ms, o.duration_source, o.timeout, o.retry_count, o.complexity,
+                   o.verification_source, o.error_kind, o.context_bucket
+            FROM experiences e
+            LEFT JOIN experience_observations o ON o.event_id = e.event_id
+            ORDER BY e.created_at ASC, e.event_id ASC
+            """
+        ).fetchall()
+        return [
+            {
+                "event_id": r["event_id"],
+                "task_class": r["task_class"],
+                "role": r["role"],
+                "model_id": r["model_id"],
+                "verification": r["verification"],
+                "created_at": r["created_at"],
+                "provider": provider_for_model_id(str(r["model_id"])),
+                **self._observation_from_row(r),
+            }
+            for r in rows
+        ]
 
     @staticmethod
     def empty_experience_summary() -> Dict[str, Any]:
-        return {"total": 0, "by_model": [], "by_task_class": [], "by_role": [], "by_verification": [], "by_assignment": []}
+        return {
+            "total": 0,
+            "by_model": [],
+            "by_task_class": [],
+            "by_role": [],
+            "by_verification": [],
+            "by_assignment": [],
+            "by_model_timing": [],
+        }
 
     def summarize_experiences(self) -> Dict[str, Any]:
-        """Aggregate experience counts by model, task class, role, and verification outcome."""
+        """Aggregate experience counts by model, task class, role, and verification outcome.
+
+        `by_model_timing` adds per-model duration and timeout statistics; models without any
+        timed observation report `duration_ms` as None.
+        """
 
         if not self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='experiences'"
@@ -2709,6 +2943,7 @@ class Ledger:
         total = int(
             self._conn.execute("SELECT COUNT(*) AS cnt FROM experiences").fetchone()["cnt"]
         )
+        timing = self._experience_timing_by_model()
         return {
             "total": total,
             "by_assignment": [dict(row) for row in assignments],
@@ -2716,7 +2951,51 @@ class Ledger:
             "by_task_class": _group("task_class"),
             "by_role": _group("role"),
             "by_verification": _group("verification"),
+            "by_model_timing": timing,
         }
+
+    def _experience_timing_by_model(self) -> List[Dict[str, Any]]:
+        """Per-model duration / timeout statistics; empty when no observation table exists.
+
+        Legacy `experience_key` ledgers have no `event_id` column to join on, so they report no
+        timing data instead of failing the read-only summary.
+        """
+        if not self._experience_observations_table_exists():
+            return []
+        if self.inspect_schema_compatibility()["tables"]["experiences"]["status"] != "compatible":
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT e.model_id,
+                   COUNT(*) AS count,
+                   SUM(CASE WHEN o.timeout = 1 THEN 1 ELSE 0 END) AS timeout_count,
+                   COUNT(o.duration_ms) AS timed_count,
+                   AVG(o.duration_ms) AS duration_ms_avg,
+                   MIN(o.duration_ms) AS duration_ms_min,
+                   MAX(o.duration_ms) AS duration_ms_max,
+                   SUM(CASE WHEN o.retry_count IS NOT NULL THEN o.retry_count ELSE 0 END) AS retry_total
+            FROM experiences e
+            LEFT JOIN experience_observations o ON o.event_id = e.event_id
+            GROUP BY e.model_id
+            ORDER BY e.model_id ASC
+            """
+        ).fetchall()
+        return [
+            {
+                "model_id": r["model_id"],
+                "provider": provider_for_model_id(str(r["model_id"])),
+                "count": int(r["count"]),
+                "timed_count": int(r["timed_count"]),
+                "timeout_count": int(r["timeout_count"]),
+                "duration_ms": {
+                    "avg": round(float(r["duration_ms_avg"]), 3) if r["duration_ms_avg"] is not None else None,
+                    "min": r["duration_ms_min"],
+                    "max": r["duration_ms_max"],
+                } if r["timed_count"] else None,
+                "retry_count_total": int(r["retry_total"]),
+            }
+            for r in rows
+        ]
 
 
 def compute_experiment_run_status(
@@ -2745,3 +3024,55 @@ def _opt_bool(value: Optional[bool]) -> Optional[int]:
     if value is None:
         return None
     return 1 if value else 0
+
+
+def _validate_experience_observation(
+    *,
+    duration_ms: Any,
+    duration_source: Any,
+    timeout: Any,
+    retry_count: Any,
+    complexity: Any,
+    verification_source: Any,
+    error_kind: Any,
+    context_bucket: Any,
+) -> Dict[str, Any]:
+    """Validate optional observation fields and return SQLite-ready column values.
+
+    Raises ValueError before any database access so a rejected call has no side effects.
+    `bool` is rejected wherever an integer is expected because `bool` is an `int` subclass.
+    """
+    if duration_ms is not None and not (type(duration_ms) is int and duration_ms > 0):
+        raise ValueError("duration_ms must be a positive integer")
+    if (duration_ms is None) != (duration_source is None):
+        raise ValueError("duration_ms and duration_source must be provided together")
+    if duration_source is not None and duration_source not in EXPERIENCE_DURATION_SOURCES:
+        raise ValueError(
+            f"duration_source must be one of {list(EXPERIENCE_DURATION_SOURCES)}"
+        )
+    if timeout is not None and type(timeout) is not bool:
+        raise ValueError("timeout must be a boolean")
+    if retry_count is not None and not (type(retry_count) is int and retry_count >= 0):
+        raise ValueError("retry_count must be a non-negative integer")
+    if complexity is not None and complexity not in EXPERIENCE_COMPLEXITY_LEVELS:
+        raise ValueError(f"complexity must be one of {list(EXPERIENCE_COMPLEXITY_LEVELS)}")
+    if verification_source is not None and verification_source not in EXPERIENCE_VERIFICATION_SOURCES:
+        raise ValueError(
+            f"verification_source must be one of {list(EXPERIENCE_VERIFICATION_SOURCES)}"
+        )
+    if error_kind is not None and error_kind not in EXPERIENCE_ERROR_KINDS:
+        raise ValueError(f"error_kind must be one of {list(EXPERIENCE_ERROR_KINDS)}")
+    if error_kind == "timeout" and timeout is not True:
+        raise ValueError("error_kind 'timeout' requires timeout=True")
+    if context_bucket is not None and context_bucket not in EXPERIENCE_CONTEXT_BUCKETS:
+        raise ValueError(f"context_bucket must be one of {list(EXPERIENCE_CONTEXT_BUCKETS)}")
+    return {
+        "duration_ms": duration_ms,
+        "duration_source": duration_source,
+        "timeout": _opt_bool(timeout),
+        "retry_count": retry_count,
+        "complexity": complexity,
+        "verification_source": verification_source,
+        "error_kind": error_kind,
+        "context_bucket": context_bucket,
+    }

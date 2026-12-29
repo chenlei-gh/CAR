@@ -344,6 +344,23 @@ def cvar(values: Sequence[float], alpha: float = 0.95) -> Optional[float]:
     return round(sum(tail) / len(tail), 6)
 
 
+def ewma(values: Sequence[float], alpha: float = 0.3) -> Optional[float]:
+    """Compute an exponentially weighted moving average over finite numeric values.
+
+    Values must be chronological (oldest to newest). Invalid values are ignored, matching
+    ``percentile`` and ``cvar``; an empty or entirely invalid series has no estimate.
+    """
+    if not 0.0 < float(alpha) <= 1.0:
+        raise ValueError("alpha must be in (0, 1]")
+    clean = [float(v) for v in values if is_finite_number(v)]
+    if not clean:
+        return None
+    result = clean[0]
+    for value in clean[1:]:
+        result = float(alpha) * value + (1.0 - float(alpha)) * result
+    return round(result, 6)
+
+
 def ewma_and_cusum_drift(
     series: Sequence[float],
     target_mean: Optional[float] = None,

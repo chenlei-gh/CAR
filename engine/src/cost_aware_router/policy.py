@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .models import BUDGET_MODES, EXECUTION_MODES, SYSTEM_MODES, utc_now_iso
+from .models import BUDGET_MODES, EXECUTION_MODES, SYSTEM_MODES, TASK_CLASSES, utc_now_iso
 
 DEFAULT_POLICY_PATH = Path(__file__).resolve().parents[2] / "policies" / "default.json"
 
@@ -53,6 +54,7 @@ NUMERIC_CAP_GUARDRAILS = (
 # `build_candidate_policy` lets a candidate adopt them even when the baseline
 # predates them; everything else remains an "unknown tunable" error.
 OPTIONAL_TUNABLE_KEYS = (
+    "scheduler_mode", "thompson_enabled", "slo_seconds", "cascade_enabled",
     "parallel_phase_planning_enabled",
     "max_parallel_workers_per_task",
 )
@@ -139,6 +141,19 @@ def validate_policy(policy: Dict[str, Any]) -> List[str]:
         errors.append(f"invalid default_execution_mode: {tunable.get('default_execution_mode')}")
     if tunable.get("default_budget_mode") not in BUDGET_MODES:
         errors.append(f"invalid default_budget_mode: {tunable.get('default_budget_mode')}")
+
+    if tunable.get("scheduler_mode", "shadow") not in ("off", "shadow", "active"):
+        errors.append("invalid tunable.scheduler_mode")
+    for key in ("thompson_enabled", "cascade_enabled"):
+        if not isinstance(tunable.get(key, False), bool):
+            errors.append(f"tunable.{key} must be a boolean")
+    targets = tunable.get("slo_seconds", {})
+    if not isinstance(targets, dict) or any(
+        key not in TASK_CLASSES or type(value) not in (int, float)
+        or not 0.001 <= value <= 86400 or not math.isfinite(value)
+        for key, value in targets.items()
+    ):
+        errors.append("tunable.slo_seconds must map task classes to 0.001..86400 seconds")
 
     exp_rate = tunable.get("exploration_rate", 0.0)
     if not isinstance(exp_rate, (int, float)) or isinstance(exp_rate, bool) or not (0.0 <= exp_rate <= 0.3):

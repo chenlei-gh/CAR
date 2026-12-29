@@ -15,6 +15,7 @@ Principles:
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import random
 from typing import Any, Dict, List, Optional, Tuple
@@ -30,6 +31,7 @@ from .deliberation import decide_deliberation_level
 from .ledger import Ledger
 from .models import BudgetSnapshot, RoutingDecision, TaskSpec
 from .statistics import percentile
+from .scheduler import plan_assignment
 
 
 def route_task(
@@ -193,21 +195,25 @@ def route_task(
     is_exploration = False
     profiles: Dict[str, Dict[str, Any]] = {}
 
+    scheduler_mode = tunable.get("scheduler_mode", "shadow")
+    use_profiles = system_mode in ("assist", "adaptive")
+    active = scheduler_mode == "active" and use_profiles
+    scheduler_blocked = False
+    observed = {}
     if roles and candidates:
         if capability_profiles is not None:
-            profiles = capability_profiles if system_mode in ("assist", "adaptive") else {}
-        else:
-            profiles = (
-                build_capability_profiles(
-                    ledger=ledger,
-                    min_samples=int(tunable.get("min_samples_for_model_preference", 20)),
-                    half_life_days=float(tunable.get("half_life_days", 30.0)),
-                    drift_window_size=int(tunable.get("drift_window_size", 10)),
-                    drift_drop_threshold=float(tunable.get("drift_drop_threshold", 0.25)),
-                )
-                if (ledger is not None and system_mode in ("assist", "adaptive"))
-                else {}
+            observed = capability_profiles
+        elif ledger is not None and (use_profiles or scheduler_mode != "off"):
+            observed = build_capability_profiles(
+                ledger=ledger,
+                min_samples=int(tunable.get("min_samples_for_model_preference", 20)),
+                half_life_days=float(tunable.get("half_life_days", 30.0)),
+                drift_window_size=int(tunable.get("drift_window_size", 10)),
+                drift_drop_threshold=float(tunable.get("drift_drop_threshold", 0.25)),
+                include_observations=scheduler_mode != "off",
             )
+        if use_profiles:
+            profiles = observed
 
         selected, excluded, probs, is_exploration, model_warnings = _select_models_for_roles(
             roles=roles,
@@ -217,8 +223,30 @@ def route_task(
             policy=policy,
             rng_seed=rng_seed,
         )
+        if scheduler_mode != "off":
+            groups = []
+            offset = 0
+            for phase in phases:
+                end = offset + phase["count"]
+                if phase["parallel"]:
+                    groups.append(list(range(offset, end)))
+                offset = end
+            planned_task = replace(task, metadata={"parallel_groups": groups})
+            plan = plan_assignment(roles, candidates, observed, planned_task, policy, rng_seed)
+            proposed = plan["selected_models"]
+            plan.update(mode="active" if active else "shadow", advisory_only=True,
+                        baseline_models=selected, changed=proposed != selected)
+            phase_plan["scheduler"] = plan
+            if active:
+                scheduler_blocked = len(proposed) != len(roles) or not all(proposed)
+                selected = [] if scheduler_blocked else list(proposed)
+                excluded = plan["excluded"]
+                is_exploration = plan["is_exploration"]
+                probs = {}  # Joint assignment has no measured marginal propensities.
+                model_warnings = plan["warnings"]
         warnings.extend(model_warnings)
     elif roles and not candidates:
+        scheduler_blocked = active
         warnings.append(
             "No available_models supplied; call list_agents_and_models in Zed before pinning subagent model IDs."
         )
@@ -364,6 +392,10 @@ def route_task(
         selected = []
         reason = f"Blocked by strict budget preflight: {budget_plan.get('strict_preflight_reason')}"
 
+    if scheduler_blocked and execution_allowed:
+        execution_allowed = False
+        execution_path = "blocked"
+        reason = "No complete eligible assignment; do not dispatch a partial plan."
     if system_mode == "observe":
         warnings.append("system_mode=observe: recommendation logged for observation only.")
 
@@ -371,7 +403,7 @@ def route_task(
         "task": task.to_dict(),
         "available_models": list(candidates),
         "policy_version": policy_version,
-        "capability_profiles": profiles,
+        "capability_profiles": observed if scheduler_mode != "off" else profiles,
     }
 
     return RoutingDecision(

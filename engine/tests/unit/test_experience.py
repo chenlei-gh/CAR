@@ -10,7 +10,11 @@ import unittest
 from pathlib import Path
 
 from cost_aware_router.cli import main as cli_main
-from cost_aware_router.ledger import Ledger, SchemaIncompatibleError
+from cost_aware_router.ledger import (
+    EXPERIENCE_OBSERVATION_COLUMNS,
+    Ledger,
+    SchemaIncompatibleError,
+)
 
 EV_A = "0123456789abcdef0123456789abcdef"
 EV_B = "ffffffffffffffffffffffffffffffff"
@@ -403,6 +407,68 @@ class TestExperience(unittest.TestCase):
             with Ledger(db) as ledger:
                 with self.assertRaises(SchemaIncompatibleError):
                     ledger.record_experience(EV_A, "simple_edit", "executor", "model-a", "pass")
+
+    def test_cli_recorded_rows_are_listable_with_empty_observations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _init(tmp)
+            self.assertEqual(_add(tmp, EV_A)[0], 0)
+            with Ledger(db) as ledger:
+                rows = ledger.list_experiences()
+                self.assertEqual(len(rows), 1)
+                row = rows[0]
+                self.assertEqual(row["event_id"], EV_A)
+                self.assertEqual(row["model_id"], "model-a")
+                self.assertEqual(row["provider"], "unknown")
+                self.assertTrue(row["created_at"])
+                for col in EXPERIENCE_OBSERVATION_COLUMNS:
+                    self.assertIsNone(row[col], col)
+                # Legacy callers keep working: the observation table stays empty and the
+                # CLI-facing summary keeps its original keys plus the new timing key.
+                self.assertEqual(
+                    ledger._conn.execute(
+                        "SELECT COUNT(*) FROM experience_observations"
+                    ).fetchone()[0],
+                    0,
+                )
+                summary = ledger.summarize_experiences()
+                self.assertEqual(summary["by_model"], [{"value": "model-a", "count": 1}])
+                self.assertEqual(summary["by_model_timing"], [{
+                    "model_id": "model-a",
+                    "provider": "unknown",
+                    "count": 1,
+                    "timed_count": 0,
+                    "timeout_count": 0,
+                    "duration_ms": None,
+                    "retry_count_total": 0,
+                }])
+
+    def test_migrated_ledger_accepts_observations_and_stays_compatible(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _init(tmp)
+            _install_legacy_experiences_table(db, rows=(
+                (EV_A, "simple_edit", "executor", "model-a", "pass", "2026-01-01T00:00:00+00:00"),
+            ))
+            mig_code, _ = _run_cli("--data-dir", tmp, "migrate")
+            self.assertEqual(mig_code, 0)
+
+            with Ledger(db) as ledger:
+                # Migrated row carries no observation; a retry may fill one in.
+                self.assertFalse(
+                    ledger.record_experience(
+                        EV_A, "simple_edit", "executor", "model-a", "pass",
+                        duration_ms=250, duration_source="host", timeout=False, retry_count=0,
+                        complexity="low", verification_source="deterministic",
+                        error_kind=None, context_bucket="small",
+                    )
+                )
+                row = ledger.list_experiences()[0]
+                self.assertEqual(row["created_at"], "2026-01-01T00:00:00+00:00")
+                self.assertEqual(row["duration_ms"], 250)
+                self.assertEqual(row["context_bucket"], "small")
+                self.assertIsNone(row["error_kind"])
+                info = ledger.inspect_schema_compatibility()
+                self.assertTrue(info["schema_compatible"])
+                self.assertEqual(info["user_version"], 2)
 
 
 if __name__ == "__main__":

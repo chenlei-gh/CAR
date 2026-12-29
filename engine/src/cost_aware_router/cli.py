@@ -53,7 +53,11 @@ from .experiments import (
     run_fault_injection_suite,
     run_offline_replay,
 )
-from .ledger import DEFAULT_DATA_DIR, Ledger, SchemaIncompatibleError
+from .ledger import (
+    DEFAULT_DATA_DIR, Ledger, SchemaIncompatibleError, EXPERIENCE_DURATION_SOURCES,
+    EXPERIENCE_COMPLEXITY_LEVELS, EXPERIENCE_VERIFICATION_SOURCES,
+    EXPERIENCE_ERROR_KINDS, EXPERIENCE_CONTEXT_BUCKETS,
+)
 from .models import AGENT_ROLES, EvidenceItem, OUTCOME_STATUSES, TASK_CLASSES, TaskSpec
 from .policy import (
     PolicyError,
@@ -195,6 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_route = sub.add_parser("route", help="Compute a routing and role plan for a task JSON.")
     p_route.add_argument("--input", required=True, help="Task JSON string, file path, or '-' for stdin.")
     p_route.add_argument("--models", default="", help="Comma-separated exact native model IDs.")
+    p_route.add_argument("--explain", action="store_true", help="Include role scores and shadow assignment details.")
     p_route.add_argument("--record", action="store_true", help="Persist task & routing metadata to ledger.")
 
     p_pd = sub.add_parser("plan-deliberation", help="Decide D0-D3 deliberation plan for a task JSON.")
@@ -276,6 +281,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_hist.add_argument("--limit", type=int, default=20)
 
     sub.add_parser("capabilities", help="Show calibrated per-model capability profiles.")
+    models_parser = sub.add_parser("models", help="Read historical model observations, not live inventory.")
+    view = models_parser.add_mutually_exclusive_group()
+    view.add_argument("--health", action="store_true")
+    view.add_argument("--performance", action="store_true")
 
     p_eval = sub.add_parser("evaluate", help="Compute metrics, experiment comparison, or attribution summary.")
     p_eval.add_argument("--mode", choices=("metrics", "experiments", "attributions"), default="metrics")
@@ -492,6 +501,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exact requested model ID (Unicode letters/digits with . _ : / - separators), or 'unknown' (default).",
     )
     p_experience_add.add_argument("--verification", required=True, choices=OUTCOME_STATUSES)
+    p_experience_add.add_argument("--duration-ms", type=int)
+    p_experience_add.add_argument("--duration-source", choices=EXPERIENCE_DURATION_SOURCES)
+    p_experience_add.add_argument("--timeout", action="store_true", default=None)
+    p_experience_add.add_argument("--retry-count", type=int)
+    p_experience_add.add_argument("--complexity", choices=EXPERIENCE_COMPLEXITY_LEVELS)
+    p_experience_add.add_argument("--verification-source", choices=EXPERIENCE_VERIFICATION_SOURCES)
+    p_experience_add.add_argument("--error-kind", choices=EXPERIENCE_ERROR_KINDS)
+    p_experience_add.add_argument("--context-bucket", choices=EXPERIENCE_CONTEXT_BUCKETS)
     p_experience_sub.add_parser("summary", help="Aggregate experience counts by model, task class, and role.")
 
     p_aud = sub.add_parser("export-audit", help="Export recent audit events.")
@@ -543,7 +560,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         exp_schema_info: Optional[Dict[str, Any]] = None
         if args.command not in ("recover", "migrate") and paths["db"].exists():
             try:
-                with Ledger(paths["db"], read_only=args.command == "experience") as auth_ledger:
+                with Ledger(paths["db"], read_only=args.command in ("experience", "models")) as auth_ledger:
                     auth = auth_ledger.get_authoritative_policy()
                     if args.command == "experience" and args.experience_cmd == "add":
                         exp_schema_info = auth_ledger.inspect_schema_compatibility()
@@ -779,6 +796,27 @@ def main(argv: Optional[List[str]] = None) -> int:
                 props = payload if isinstance(payload, list) else payload.get("proposals", [])
                 return _emit(classify_disagreement(props))
 
+        if args.command == "models":
+            if not paths["db"].exists():
+                return _emit({"models": {}})
+            with Ledger(paths["db"], read_only=True) as ledger:
+                cfg = policy["tunable"]
+                profiles = build_capability_profiles(
+                    ledger, cfg["min_samples_for_model_preference"], cfg.get("half_life_days", 30),
+                    cfg.get("drift_window_size", 10), cfg.get("drift_drop_threshold", 0.25),
+                    include_observations=True,
+                )
+            if args.performance:
+                return _emit({"models": profiles})
+            return _emit({"models": {mid: {
+                "calibration": p["calibration_status"],
+                "call_health": p["latency"]["health"],
+                "task_health": p["latency"]["task"]["health"],
+                "effective_task_ms": p["latency"]["task"]["effective_ms"],
+                **({"by_task_role": {k: v["health"] for k, v in p["latency_by_task_role"].items()}}
+                   if args.health else {}),
+            } for mid, p in profiles.items()}})
+
         # experience add must never bootstrap a ledger: require an initialized, healthy ledger first.
         if args.command == "experience" and args.experience_cmd == "add" and authoritative_policy is None:
             out = {
@@ -837,6 +875,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                         metadata=meta_to_store,
                     )
                 out = decision.to_dict()
+                if args.explain:
+                    out["explanation"] = decision.phase_plan.get("scheduler", {"status": "not_applicable"})
+                else:
+                    for item in out["phase_plan"].get("scheduler", {}).get("assignments", []):
+                        item.pop("options_considered", None)
                 if policy_warning:
                     out["policy_warning"] = policy_warning
                 return _emit(out, 0 if decision.execution_allowed else 2)
@@ -1305,6 +1348,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                             role=args.role,
                             model_id=args.model,
                             verification=args.verification,
+                            duration_ms=args.duration_ms, duration_source=args.duration_source,
+                            timeout=args.timeout, retry_count=args.retry_count,
+                            complexity=args.complexity, verification_source=args.verification_source,
+                            error_kind=args.error_kind, context_bucket=args.context_bucket,
                         )
                     except ValueError as exc:
                         return _emit({"error": "ValueError", "message": str(exc)}, 2)

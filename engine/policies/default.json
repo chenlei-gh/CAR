@@ -34,6 +34,13 @@
     "drift_window_size": 10,
     "drift_drop_threshold": 0.25,
     "exploration_rate": 0.05,
+    "scheduler_mode": "shadow",
+    "thompson_enabled": false,
+    "cascade_enabled": true,
+    "slo_seconds": {
+      "simple_edit": 30, "standard_bugfix": 90, "complex_bugfix": 180,
+      "parallel_modules": 120, "refactor_large": 180, "arch_decision": 240
+    },
     "half_life_days": 30.0,
     "default_execution_mode": "auto",
     "default_budget_mode": "controlled",

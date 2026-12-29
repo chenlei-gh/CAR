@@ -143,6 +143,12 @@ When running inside Zed (see `references/zed-runtime.md` for details):
 - Prefix each CAR routing notice and recap line with one literal ASCII asterisk and a space. In chat use a plain Markdown blockquote with an escaped star (start each line with `> \*` followed by a space). Separate items with quoted blank lines. No bold or code styling; the theme controls color. Keep native labels plain, without quoting or escaping. Leave ordinary prose unchanged.
 - Report a single item inline. For a batch, summarize once: `* 已验证 1/2 · 阻塞 1` then one line per item, blockers first: `* 阻塞 · 02 接口审查 · 缺少契约`. Use 已验证 only with passing checks, 待验证 for unchecked returns, 部分通过, 失败 or 阻塞 with a reason. Count distinct work items, not retries. Give role and exact requested ID once per mapping below the results, not as proof of runtime identity. No simulated progress or repeated dashboards.
 
+## Latency-aware delegation
+
+- For complex delegation with an initialized compatible CLI, consult `car models --health` once per relevant phase when recent timings can change the choice. Match exact available IDs and task/role. Historical health is not live availability. Avoid open channels when eligible alternatives exist; do not probe for its own sake. Prefer the shortest verified completion path, not equal model shares.
+- Use `car route --explain` with the real task and authorized inventory when comparing plans. Shadow assignments are comparisons only; never dispatch from them or a blocked decision. Respect independent review, permissions, price checks and the actual phase plan. A cascade is advice only: diagnose first and recheck verification, budget and authorization before upgrading.
+- Record `--duration-ms N --duration-source host|end_to_end|manual` only with reliable elapsed time for that work item. Never assign batch time to individual agents or guess a duration from conversation text. Use `--timeout` only for explicit timeouts; missing data stays unknown. Native Zed calls do not guarantee timing or cancellation.
+
 ## Lightweight local feedback
 
 For complex work — delegated or single-model — with authorized local recording and an initialized CLI, the parent alone serially records one final observation per work item after verification. Record the parent's own completed work as role `orchestrator` with its active model ID only if the host supplies it, otherwise `unknown`. Skip fast paths, read-only/no-log requests and items already tracked by the full workflow. Never bypass strict budget gates. See `engine/README.md` for enums.
