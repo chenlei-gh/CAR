@@ -54,7 +54,7 @@ from .experiments import (
     run_offline_replay,
 )
 from .ledger import DEFAULT_DATA_DIR, Ledger
-from .models import EvidenceItem, TaskSpec
+from .models import AGENT_ROLES, EvidenceItem, OUTCOME_STATUSES, TASK_CLASSES, TaskSpec
 from .policy import (
     PolicyError,
     load_active_or_fallback,
@@ -454,6 +454,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_recov.add_argument("--error-kind", default=None)
     p_recov.add_argument("--budget-mode", default="controlled")
 
+    p_experience = sub.add_parser(
+        "experience",
+        help="Record or summarize lightweight experience observations keyed by event-id (no budget impact).",
+    )
+    p_experience_sub = p_experience.add_subparsers(dest="experience_cmd", required=True)
+    p_experience_add = p_experience_sub.add_parser(
+        "add",
+        help="Record one experience observation; retrying with the same --event-id is idempotent.",
+    )
+    p_experience_add.add_argument(
+        "--event-id",
+        required=True,
+        help="32-char lowercase hex ID, one per independent work item; reuse the same value on retry.",
+    )
+    p_experience_add.add_argument("--task-class", required=True, choices=TASK_CLASSES)
+    p_experience_add.add_argument("--role", required=True, choices=AGENT_ROLES)
+    p_experience_add.add_argument(
+        "--model",
+        default="unknown",
+        help="Exact requested model ID (Unicode letters/digits with . _ : / - separators), or 'unknown' (default).",
+    )
+    p_experience_add.add_argument("--verification", required=True, choices=OUTCOME_STATUSES)
+    p_experience_sub.add_parser("summary", help="Aggregate experience counts by model, task class, and role.")
+
     p_aud = sub.add_parser("export-audit", help="Export recent audit events.")
     p_aud.add_argument("--limit", type=int, default=50)
 
@@ -502,7 +526,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         authoritative_error: Optional[str] = None
         if args.command != "recover" and paths["db"].exists():
             try:
-                with Ledger(paths["db"]) as auth_ledger:
+                with Ledger(paths["db"], read_only=args.command == "experience") as auth_ledger:
                     auth = auth_ledger.get_authoritative_policy()
                 if auth is not None:
                     authoritative_version = auth.get("version")
@@ -519,6 +543,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                             )
             except Exception as exc:
                 authoritative_error = f"Failed to read authoritative policy from SQLite ledger: {exc}"
+
+        if args.command == "experience" and args.experience_cmd == "summary":
+            if not paths["db"].exists():
+                return _emit(Ledger.empty_experience_summary())
+            with Ledger(paths["db"], read_only=True) as ledger:
+                return _emit(ledger.summarize_experiences())
 
         recovery_commands = {"recover", "export-audit", "init", "fault-test"}
         if authoritative_error:
@@ -643,6 +673,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.mode == "classify-disagreement":
                 props = payload if isinstance(payload, list) else payload.get("proposals", [])
                 return _emit(classify_disagreement(props))
+
+        # experience add must never bootstrap a ledger: require an initialized, healthy ledger first.
+        if args.command == "experience" and args.experience_cmd == "add" and authoritative_policy is None:
+            out = {
+                "error": "PolicyError" if authoritative_error else "LedgerNotInitialized",
+                "message": authoritative_error
+                or "Ledger is not initialized; run 'car init' before recording experiences.",
+                "db_path": str(paths["db"]),
+                "ledger_exists": paths["db"].exists(),
+            }
+            return _emit(out, 2)
 
         with Ledger(paths["db"]) as ledger:
             if args.command == "route":
@@ -1132,6 +1173,29 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             if args.command == "export-audit":
                 return _emit({"events": ledger.list_audit_events(args.limit)})
+
+            if args.command == "experience":
+                if args.experience_cmd == "add":
+                    try:
+                        inserted = ledger.record_experience(
+                            event_id=args.event_id,
+                            task_class=args.task_class,
+                            role=args.role,
+                            model_id=args.model,
+                            verification=args.verification,
+                        )
+                    except ValueError as exc:
+                        return _emit({"error": "ValueError", "message": str(exc)}, 2)
+                    return _emit(
+                        {
+                            "inserted": inserted,
+                            "event_id": args.event_id,
+                            "task_class": args.task_class,
+                            "role": args.role,
+                            "model_id": args.model,
+                            "verification": args.verification,
+                        }
+                    )
 
         return _emit({"error": "Unhandled command"}, 1)
     except ProtocolError as exc:

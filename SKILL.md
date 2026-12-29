@@ -44,6 +44,12 @@ Skip model discovery, capability profiling, cost estimation, and delegation when
 
 Execute directly, verify proportionally, and do not narrate routing decisions.
 
+## Decision checkpoint
+
+A missing routing keyword is not a shortcut. For complex work, after initial scoping and before broad reads or implementation, state one choice: direct with a reason, delegate with roles and disjoint scopes, or blocked with the missing prerequisite. If scope is unclear, make one bounded batch of targeted checks, then decide. Independent lookups alone do not require delegation.
+
+After two exploration batches without new evidence, repeated unchanged reads, or a material scope change, stop scanning. Reuse evidence, identify the remaining question and change approach or ask. At handoff or compaction preserve and restore the path, permissions, requested IDs, session handles, scope owners, verification, pending steps and event IDs. Check outstanding work before reissuing calls; missing state is not approval.
+
 ## Execution Paths
 
 Pick the simplest path that satisfies the task:
@@ -111,11 +117,19 @@ Report unresolved uncertainty plainly instead of masking it with extra model cal
 When running inside Zed (see `references/zed-runtime.md` for details):
 
 - Prefer native tools, parallel tool calls, and `spawn_agent`.
-- Call `list_agents_and_models` before choosing a specific or non-default subagent model.
+- Before fresh delegation or explicit model selection call `list_agents_and_models`; reuse a valid result within this session. Refresh after configuration changes, stale/absent inventory or selection failure.
 - For `spawn_agent`, pass only exact `models[].id` values from the native Zed agent entry (`is_native: true`).
-- Omit `model` when configured defaults are sufficient.
+- Compare authorized candidates by role, evidence, constraints and known total cost. Prefer complementary models for independent review when useful, not diversity quotas. Briefly explain same-model reuse across roles. Pin even a selected default. Omit only for explicitly requested inheritance or permitted fallback when discovery fails; never silently substitute a requested model.
+- Set `label` to `[model ID · role] task` using the exact requested ID, or `[默认模型·未确认] task` for unknown inheritance. On resume retain the original identity if known. Keep labels outside blind review prompts. Report role, requested ID, work and verification at completion; distinguish requests from confirmed runtime identity.
 - Reuse `session_id` for related follow-ups, and **never** combine `session_id` with `model`.
 - Never claim to have switched the parent agent's active model, intercepted hidden model calls, or read exact billing telemetry unless the host explicitly exposes those controls.
+
+## Lightweight local feedback
+
+For complex delegated work with authorized local recording and an initialized CLI, the parent alone serially records one final observation per work item after verification. Skip fast paths, read-only/no-log requests and items already tracked by the full workflow. Never bypass strict budget gates. See `engine/README.md` for enums.
+
+- Generate a fresh event ID per item with `python3 -c "import secrets;print(secrets.token_hex(16))"`; preserve it across retries. Use `car experience add --event-id HEX --task-class CLASS --role ROLE --model ID --verification RESULT` with the requested ID or `unknown` and `pass`, `partial`, `fail` or `unverified` based on checks, not self-report. Never log prompts, code, credentials or fees.
+- If unavailable, report skipped recording; do not initialize, fabricate success or retry conflicts with new IDs. `car experience summary` gives descriptive counts only, not verified capability rankings or billing.
 
 ## User-Facing Summary & Routing Plan Contract
 

@@ -8,9 +8,9 @@ When the following tools are present in the current session, use them directly i
 
 | Tool / Parameter | Purpose | Rule |
 |---|---|---|
-| `list_agents_and_models` | Discover agents and models actually selectable right now | Call **on demand** before picking a specific or non-default subagent model. Skip on Fast Path. |
+| `list_agents_and_models` | Discover agents and models actually selectable right now | Discover before fresh delegation or explicit selection; reuse valid session inventory. Skip on Fast Path. |
 | `spawn_agent` | Create a native Zed subagent | Prefer over inventing external orchestration. Pass complete self-contained context. |
-| `spawn_agent.model` | Select a specific subagent model | Pass only an exact `models[].id` from the native agent entry where `is_native` is `true`. Omit when default is sufficient. |
+| `spawn_agent.model` | Select a specific subagent model | Pass only an exact `models[].id` from the native agent entry where `is_native` is `true`. Pin even a selected default; see fallback below. |
 | `spawn_agent.session_id` | Continue an existing subagent session | Reuse for related follow-ups while context stays valid. **Never combine `session_id` with `model`.** |
 | Parallel native tool calls | Concurrent reads/searches/checks | Prefer over spawning subagents for independent lookups or deterministic operations. |
 
@@ -42,6 +42,8 @@ Do **not** promise or imply capabilities that this skill cannot perform in Zed:
 - Never invent, normalize, or paraphrase a model ID. Copy the exact string returned by `list_agents_and_models`.
 - If a user requests a specific model that is absent or unsupported for native `spawn_agent`, mark it `unavailable` (or `unknown` if the listing is incomplete), explain clearly, and do **not** silently substitute another model.
 - Only omit `model` to inherit the user's configured default when no specific override was requested and fallback is allowed.
+
+For fresh delegation, discover once per valid session inventory, compare role fit and pin the exact native ID. Label every dispatch `[model ID · role] task` (requested, not verified); use `[默认模型·未确认]` only for permitted unknown defaults. On resume reuse the prior label identity, never pass `model` with `session_id`.
 
 ## 5. Skill Installation Locations in Zed
 

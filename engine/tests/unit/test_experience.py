@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from cost_aware_router.cli import main as cli_main
+from cost_aware_router.ledger import Ledger
+
+EV_A = "0123456789abcdef0123456789abcdef"
+EV_B = "ffffffffffffffffffffffffffffffff"
+EV_C = "00000000000000000000000000000000"
+
+
+def _add(tmp: str, event_id: str, **overrides: str) -> tuple:
+    args = {
+        "task_class": "simple_edit",
+        "role": "executor",
+        "model": "model-a",
+        "verification": "pass",
+    }
+    args.update(overrides)
+    argv = [
+        "--data-dir", tmp, "experience", "add", "--event-id", event_id,
+        "--task-class", args["task_class"], "--role", args["role"],
+        "--model", args["model"], "--verification", args["verification"],
+    ]
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = cli_main(argv)
+    return code, json.loads(buf.getvalue())
+
+
+def _summary(tmp: str) -> tuple:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = cli_main(["--data-dir", tmp, "experience", "summary"])
+    return code, json.loads(buf.getvalue())
+
+
+def _init(tmp: str) -> Path:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = cli_main(["--data-dir", tmp, "init"])
+    assert code == 0, buf.getvalue()
+    return Path(json.loads(buf.getvalue())["db_path"])
+
+
+class TestExperience(unittest.TestCase):
+    def test_same_dimensions_different_events_accumulate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init(tmp)
+            self.assertEqual(_add(tmp, EV_A)[0], 0)
+            self.assertEqual(_add(tmp, EV_B)[0], 0)
+            code, summary = _summary(tmp)
+            self.assertEqual(code, 0)
+            self.assertEqual(summary["total"], 2)
+            self.assertEqual(summary["by_assignment"], [{
+                "model_id": "model-a", "task_class": "simple_edit", "role": "executor",
+                "verification": "pass", "count": 2,
+            }])
+            self.assertEqual(summary["by_model"], [{"value": "model-a", "count": 2}])
+            self.assertEqual(summary["by_task_class"], [{"value": "simple_edit", "count": 2}])
+            self.assertEqual(summary["by_role"], [{"value": "executor", "count": 2}])
+            self.assertEqual(summary["by_verification"], [{"value": "pass", "count": 2}])
+
+    def test_retry_reusing_event_id_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init(tmp)
+            code, first = _add(tmp, EV_A)
+            self.assertEqual(code, 0)
+            self.assertTrue(first["inserted"])
+            code, retry = _add(tmp, EV_A)
+            self.assertEqual(code, 0)
+            self.assertFalse(retry["inserted"])
+            self.assertEqual(retry["event_id"], EV_A)
+            self.assertEqual(_summary(tmp)[1]["total"], 1)
+
+    def test_same_event_id_with_different_dimensions_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init(tmp)
+            self.assertEqual(_add(tmp, EV_A, verification="pass")[0], 0)
+            for override in (
+                {"verification": "fail"},
+                {"model": "model-b"},
+                {"role": "reviewer"},
+                {"task_class": "research"},
+            ):
+                code, out = _add(tmp, EV_A, **override)
+                self.assertEqual(code, 2, override)
+                self.assertEqual(out["error"], "ValueError")
+                self.assertIn("Conflicting event_id", out["message"])
+            self.assertEqual(_summary(tmp)[1]["total"], 1)
+            self.assertEqual(_summary(tmp)[1]["by_verification"], [{"value": "pass", "count": 1}])
+
+    def test_unicode_model_id_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init(tmp)
+            for event_id, model in (
+                (EV_A, "非线/minimax-m4"),
+                (EV_B, "通义千问-最新.2"),
+                (EV_C, "模型:版本_1"),
+            ):
+                code, out = _add(tmp, event_id, model=model)
+                self.assertEqual(code, 0, model)
+                self.assertEqual(out["model_id"], model)
+            summary = _summary(tmp)[1]
+            self.assertEqual(summary["total"], 3)
+            self.assertEqual(
+                summary["by_model"],
+                [
+                    {"value": "模型:版本_1", "count": 1},
+                    {"value": "通义千问-最新.2", "count": 1},
+                    {"value": "非线/minimax-m4", "count": 1},
+                ],
+            )
+
+    def test_model_id_rejects_whitespace_and_malformed_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init(tmp)
+            for index, bad_model in enumerate(
+                ("my favorite model", "model a\tb", " model-a", "model-a ", "", "非 线", "x" * 129)
+            ):
+                code, out = _add(tmp, f"{index:032x}", model=bad_model)
+                self.assertEqual(code, 2, repr(bad_model))
+                self.assertEqual(out["error"], "ValueError")
+            self.assertEqual(_summary(tmp)[1]["total"], 0)
+
+            # A leading separator is rejected by the ledger validator; pass it with '=' so
+            # argparse does not mistake it for an option flag.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = cli_main([
+                    "--data-dir", tmp, "experience", "add", "--event-id", EV_A,
+                    "--task-class", "simple_edit", "--role", "executor",
+                    "--model=-leading", "--verification", "pass",
+                ])
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(buf.getvalue())["error"], "ValueError")
+            self.assertEqual(_summary(tmp)[1]["total"], 0)
+
+    def test_event_id_format_enforced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init(tmp)
+            for bad_id in (
+                EV_A.upper(),
+                EV_A[:-1],
+                EV_A + "0",
+                "g" * 32,
+                " " + EV_A[:-1],
+                EV_A[:-1] + " ",
+                "exp_" + EV_A[:-4],
+            ):
+                code, out = _add(tmp, bad_id)
+                self.assertEqual(code, 2, repr(bad_id))
+                self.assertEqual(out["error"], "ValueError")
+                self.assertIn("event_id", out["message"])
+            self.assertEqual(_summary(tmp)[1]["total"], 0)
+
+            # --event-id is mandatory: argparse rejects its absence before any ledger access.
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                cli_main([
+                    "--data-dir", tmp, "experience", "add",
+                    "--task-class", "simple_edit", "--role", "executor", "--verification", "pass",
+                ])
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_invalid_enums_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init(tmp)
+            for invalid in (
+                ["--task-class", "not_a_class", "--role", "executor", "--verification", "pass"],
+                ["--task-class", "simple_edit", "--role", "not_a_role", "--verification", "pass"],
+                ["--task-class", "simple_edit", "--role", "executor", "--verification", "maybe"],
+            ):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                    cli_main(["--data-dir", tmp, "experience", "add", "--event-id", EV_A, *invalid])
+                self.assertEqual(ctx.exception.code, 2)
+            self.assertEqual(_summary(tmp)[1]["total"], 0)
+
+    def test_model_defaults_to_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _init(tmp)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = cli_main([
+                    "--data-dir", tmp, "experience", "add", "--event-id", EV_A,
+                    "--task-class", "research", "--role", "researcher", "--verification", "partial",
+                ])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(buf.getvalue())["model_id"], "unknown")
+            self.assertEqual(_summary(tmp)[1]["by_model"], [{"value": "unknown", "count": 1}])
+
+    def test_uninitialized_ledger_refuses_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out = _add(tmp, EV_A)
+            self.assertEqual(code, 2)
+            self.assertEqual(out["error"], "LedgerNotInitialized")
+            self.assertFalse(out["ledger_exists"])
+            # Nothing may be bootstrapped: no database file and no sidecar directories.
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+            # summary stays read-only and does not bootstrap a ledger either.
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli_main(["--data-dir", tmp, "experience", "summary"])
+            self.assertEqual(code, 0)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_initialized_legacy_ledger_needs_no_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _init(tmp)
+            with Ledger(db) as ledger:
+                ledger._conn.execute("DROP TABLE experiences")
+                ledger._conn.execute("DROP INDEX IF EXISTS idx_experiences_model")
+            self.assertEqual(_summary(tmp)[1]["by_assignment"], [])
+            with Ledger(db, read_only=True) as ledger:
+                self.assertIsNone(ledger._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='experiences'"
+                ).fetchone())
+            code, out = _add(tmp, EV_A, model="非线/minimax-m4")
+            self.assertEqual(code, 0)
+            self.assertTrue(out["inserted"])
+            with Ledger(db) as ledger:
+                self.assertEqual(ledger.summarize_experiences()["total"], 1)
+                self.assertEqual(ledger._conn.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(_summary(tmp)[1]["by_model"], [{"value": "非线/minimax-m4", "count": 1}])
+
+    def test_no_side_effects_on_budget_tasks_or_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _init(tmp)
+            with Ledger(db) as ledger:
+                audit_before = len(ledger.list_audit_events(1000))
+            for event_id in (EV_A, EV_B, EV_C):
+                self.assertEqual(_add(tmp, event_id)[0], 0)
+            self.assertEqual(_add(tmp, EV_A)[0], 0)  # retry
+            _summary(tmp)
+            with Ledger(db) as ledger:
+                self.assertEqual(ledger.list_incomplete_tasks(), [])
+                self.assertEqual(ledger.list_held_reservations(), [])
+                self.assertEqual(ledger.list_calls(), [])
+                self.assertEqual(ledger.list_tasks_with_outcomes(), [])
+                self.assertEqual(len(ledger.list_audit_events(1000)), audit_before)
+                ok, _ = ledger.health_check()
+                self.assertTrue(ok)
+
+
+if __name__ == "__main__":
+    unittest.main()

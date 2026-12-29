@@ -19,7 +19,7 @@
 | `statistics.py` | 定点数（`USD_SCALE=100_000_000`，`1e-8 USD` 精度）金额换算、Wilson 区间、Beta 与分层收缩后验、非劣效检验、配对二元比较（Wald 差值区间裁剪至 `[-1, 1]` + log-space 精确双侧 McNemar p 值防溢出 + 小样本四字段区分）、P50/P95/CVaR95、EWMA/CUSUM 漂移检测 |
 | `policy.py` | 策略加载、校验、版本快照、SQLite 权威策略单一事实来源（`authoritative_policy` 优先，`active.json` 仅为可重建副本）、自然序（`v10 > v9`）回退及不可进化红线（`frozen_guardrails`） |
 | `budget.py` | 严格 / 受控 / 观察三种预算模式；定点数精准比较 `settled + reserved + upper_bound <= budget`；防低额预留定价绑定校验；超时保留预留 |
-| `ledger.py` | SQLite Schema v2 13 表账本（含 `experiment_runs`/`experiment_items`）；`BEGIN IMMEDIATE` 可重入事务与 `SQLITE_BUSY` 重试；实验项原子领取（`_active_reservation` 持久化绑定）、原子结算、对账与事务内 `run_status` 即时同步（严禁静默截断负余额）；SQLite 权威策略读取（`get_authoritative_policy`） |
+| `ledger.py` | SQLite Schema v2 13 表账本（含 `experiment_runs`/`experiment_items`）；`BEGIN IMMEDIATE` 可重入事务与 `SQLITE_BUSY` 重试；实验项原子领取（`_active_reservation` 持久化绑定）、原子结算、对账与事务内 `run_status` 即时同步（严禁静默截断负余额）；SQLite 权威策略读取（`get_authoritative_policy`）；轻量经验观测表 `experiences`（调用方提供 32 位十六进制 `event_id` 为主键，重试复用，独立于预算/训练样本，旧库打开时幂等建表） |
 | `decision.py` | 跨学科协作方案 `A`–`E` 价值信息量（VOI）评估（安全红线优先级高于 VOI，不捏造虚假美元损失） |
 | `deliberation.py` | 协议状态机、修复后的 D0 触发规则、分离战略收敛（`strategic_converged`）与行动收敛（`action_converged`）、未收敛后 `tool_verify` 结构化约束与 `finalize` 拒止、Phase 1 提案 `bundle_sha256` 锁定/防篡改校验、四类分歧分类、同源证据去重、匿名化中转、三层合规校验、`decision_hash` 验证绑定与原子 checkpoint 提交 |
 | `capabilities.py` | 基于确定性/人工验证与阶段级贡献归因的贝叶斯 Beta 下界、`(task_class, role)` 分层收缩画像、P95/CVaR95 尾成本与 EWMA/CUSUM 漂移检测 |
@@ -28,9 +28,11 @@
 | `evolution.py` | 离线失败诊断、回归候选用例生成、候选策略提议、fail-closed 红线与留出集门禁（强制版本绑定、缺失/非有限指标拦截、未知成本上限、改善死区、非劣效统计）、事务内串行化冷却期晋升、损坏 `active.json` 拒止、跨存储异常回滚与一键回滚 |
 | `experiments.py` | 零付费离线历史回放（`run_offline_replay`）、6 项确定性本地故障注入套件（`run_fault_injection_suite`）、SQLite 持久化可恢复 A–F 批量对照实验运行器（`ExperimentRunner`，含 `needs_reconciliation` 布尔信号、全量成本/超支/未对账预留统计与配对 McNemar 比较） |
 | `recovery.py` | 幂等执行键（兼容历史格式并按 `attempt` 隔离重试）、非模型错误分类、账本健康检查、未完成任务与悬空预留审计 |
-| `cli.py` | 统一 JSON 输出命令行入口（含严格布尔解析与拒止退出码 `2`） |
+| `cli.py` | 统一 JSON 输出命令行入口（含严格布尔解析与拒止退出码 `2`；`experience add/summary` 轻量经验记录与四维聚合统计） |
 
 ## 关键安全与可靠性契约
+
+- **轻量经验记录（无预算/训练副作用）**：`experience add --event-id <32 位小写十六进制>` 为必填，每个独立工作项生成一个随机 ID（如 `python3 -c "import secrets;print(secrets.token_hex(16))"`），重试时复用同一 ID；**不按维度去重**，相同维度的不同事件会各自累计。同 ID 重试且四维度（任务类别、角色、请求模型 ID 或 `unknown`、验证结果）完全一致时幂等返回 `inserted: false`（退出码 0）；同 ID 但任一维度不同则拒止（退出码 2）。不接受任何自由文本（无 `--notes`/`--summary`），不推测费用。模型 ID 允许 Unicode 字母数字加 `._:/-` 分隔符（如 `非线/minimax-m4`），禁止任何空白字符，首字符须为字母数字，最长 128；其余三个维度为严格枚举。**未初始化库拒绝写入**：`add` 要求账本已存在且权威策略健康，否则返回 `LedgerNotInitialized`（退出码 2）且不创建任何文件；`summary` 在无账本时返回空计数，同样不创建文件。数据写入独立 `experiences` 表，不写 `tasks`/`calls`/`outcomes`/`attributions`/`budget_reservations`，也不产生审计事件，因此不影响预算快照、能力画像、评估指标与 `recover` 审计结果。表通过 `CREATE TABLE IF NOT EXISTS` 幂等创建，已初始化的旧版账本（无此表）以可写方式打开时自动补建，无需手工迁移，`SCHEMA_VERSION` 不变。`experience summary` 按 `by_model`/`by_task_class`/`by_role`/`by_verification` 四个维度返回计数，`by_assignment` 给出四者联合分组；查询只读，不补建表。
 
 - **严格预检拒止**：`strict` 模式下若存在必需角色但无可用模型、选中模型数少于必需角色数、计划调用超预算或定价缺失，`route` 返回 `execution_path: "blocked"`、`execution_allowed: false`、`selected_models: []`、`proposed_models: [...]`，CLI 退出码为 `2`。
 - **执行前原子领取、预留绑定与跨项守恒、原子结算、对账闭环与未知费用保护**：`ExperimentRunner.resume_run` 通过 `Ledger.try_claim_experiment_item` 在单个 `BEGIN IMMEDIATE` 事务内原子完成 `cost_overrun` 熔断检查、终态/已 `running` 跳过、定点数预算预留（单项 `max_cost_usd`，兼容 `cost_upper_bound_usd`）、写入持久化 `_active_reservation`（`reserved_usd`/`attempt`/`reserved_at`）、置 `status='running'` 与 `attempts + 1`，调用 `executor` 前会剥离内部 `_active_reservation` 键；结算与对账均严格校验 `_active_reservation` 绑定（存在但损坏的 `_active_reservation` 禁止降级为旧数据，同时校验 `attempt` 与 `reserved_usd`），旧数据缺失权威上界时拒绝自动释放，并校验同一实验内其余项已结算与有效预留总额的费用守恒下界（严禁跨项错放或截断负余额），同时在同一事务内通过 `compute_experiment_run_status` 即时同步 `experiment_runs.status`；`resume_run` 结束阶段通过 `Ledger.finalize_experiment_run_snapshot` 在单个写锁事务内重算并落盘最终 `status` 与 `summary`，消除并发对账被旧快照覆盖的窗口。并发恢复或进程在 `running` 阶段崩溃后恢复不会重跑或双扣；存在 `running` 或 `cost_unreconciled` 项时，`resume_run` 顶层显式返回 `"needs_reconciliation": true`（不会被 `budget_exhausted` 遮蔽），`summarize_run` 同时保留既有 `completed` 统计并补充 `protocol_violations_all`、`all_known_actual_cost_usd`、`overrun_cost_usd`、`reserved_unreconciled_usd`（优先读取 `_active_reservation`）、`cost_per_completed_success_usd` 以及配对精确 McNemar 统计比较（`paired_comparisons`，log-space 实现防大样本溢出，并区分 `observed_improvement`、`sample_sufficient`、`statistically_superior` 与 `promotion_eligible`；单测失败写入 `statistical_error` 不中断汇总）。仅在 `OfflineResultMissing`（退回预留、保持 `pending`、不增 `attempts`）或 `ConfirmedNotStartedError`（退回预留、标 `failed`）时释放预留并清除 `_active_reservation`；其余未知异常、非 `dict` 返回或缺失/非法实付 `cost_usd` 一律保留预留并标 `cost_unreconciled`（绝不当 `0` 记账）；缺失/非法上界标 `cost_unknown` 且不调用 executor；实付超上界标 `cost_overrun`、`protocol_violation=True`、整轮置 `budget_violation` 并立即停止。对处于 `running` / `cost_unreconciled` 的项，可通过 `experiment reconcile --outcome completed|not_started|still_unknown` 原子对账、清除或保留 `_active_reservation` 并记录 `experiment_item_reconciled` 审计事件。
@@ -126,6 +128,19 @@ PYTHONPATH=src python3 -m cost_aware_router.cli capabilities
 PYTHONPATH=src python3 -m cost_aware_router.cli evaluate --mode experiments
 PYTHONPATH=src python3 -m cost_aware_router.cli diagnose
 PYTHONPATH=src python3 -m cost_aware_router.cli recover
+
+# 轻量经验记录：--event-id 为必填 32 位小写十六进制随机 ID，每个工作项一个、重试复用；无自由文本、无费用推测
+# 生成 ID：python3 -c "import secrets;print(secrets.token_hex(16))"
+PYTHONPATH=src python3 -m cost_aware_router.cli experience add \
+  --event-id 0123456789abcdef0123456789abcdef \
+  --task-class standard_bugfix --role executor --model glm-5.4 --verification pass
+# 宿主未暴露请求模型 ID 时省略 --model（默认 unknown）；模型 ID 支持 Unicode 字母数字，如 非线/minimax-m4
+PYTHONPATH=src python3 -m cost_aware_router.cli experience add \
+  --event-id ffffffffffffffffffffffffffffffff \
+  --task-class research --role researcher --model '非线/minimax-m4' --verification partial
+# 未执行 car init 的数据目录：add 拒绝写入（退出码 2），summary 返回空计数，均不创建账本
+# 按模型 / 任务类别 / 角色 / 验证结果聚合计数（相同维度不同事件各自累计）
+PYTHONPATH=src python3 -m cost_aware_router.cli experience summary
 ```
 
 ## 运行测试

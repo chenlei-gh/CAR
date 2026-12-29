@@ -261,7 +261,36 @@ CREATE INDEX IF NOT EXISTS idx_tasks_class ON tasks(task_class);
 CREATE INDEX IF NOT EXISTS idx_attributions_model ON attributions(model_id);
 CREATE INDEX IF NOT EXISTS idx_outcomes_status ON outcomes(status);
 CREATE INDEX IF NOT EXISTS idx_exp_items_run ON experiment_items(run_id, status);
+
+CREATE TABLE IF NOT EXISTS experiences (
+    event_id TEXT PRIMARY KEY,
+    task_class TEXT NOT NULL,
+    role TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    verification TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_experiences_model ON experiences(model_id);
 """
+
+EVENT_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+_MODEL_ID_SEPARATORS = frozenset("._:/-")
+
+
+def is_valid_experience_model_id(value: str) -> bool:
+    """Accept exact model IDs built from Unicode letters/digits and `._:/-` separators.
+
+    Rejects empty values, anything longer than 128 characters, leading separators, and any
+    Unicode whitespace character anywhere in the value, so free text can never be stored.
+    """
+    if not value or len(value) > 128:
+        return False
+    if any(ch.isspace() for ch in value):
+        return False
+    if not value[0].isalnum():
+        return False
+    return all(ch.isalnum() or ch in _MODEL_ID_SEPARATORS for ch in value)
 
 
 class SecretDetectedError(ValueError):
@@ -2316,6 +2345,92 @@ class Ledger:
             data["result"] = json.loads(raw_res) if raw_res else None
             items.append(data)
         return items
+
+    # --- Lightweight experience observations (no budget / training-sample side effects) ---
+
+    def record_experience(
+        self,
+        event_id: str,
+        task_class: str,
+        role: str,
+        model_id: str,
+        verification: str,
+    ) -> bool:
+        """Insert one experience observation keyed by caller-supplied `event_id`.
+
+        Returns False when `event_id` already exists with identical dimensions (a retry).
+        Raises `ValueError` for a malformed event_id / model_id, or when `event_id` already
+        exists with different dimensions (a conflict that must never be silently accepted).
+        Does not touch tasks, calls, outcomes, attributions, reservations, or audit events.
+        """
+        if not EVENT_ID_PATTERN.match(event_id):
+            raise ValueError("event_id must be a 32-character lowercase hexadecimal string")
+        if not is_valid_experience_model_id(model_id):
+            raise ValueError(
+                "model_id must be a Unicode alphanumeric ID (separators . _ : / - allowed, "
+                "max 128 chars) with no whitespace"
+            )
+        now = utc_now_iso()
+        with self.transaction():
+            existing = self._conn.execute(
+                "SELECT task_class, role, model_id, verification FROM experiences WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
+            if existing is not None:
+                same = (
+                    existing["task_class"] == task_class
+                    and existing["role"] == role
+                    and existing["model_id"] == model_id
+                    and existing["verification"] == verification
+                )
+                if not same:
+                    raise ValueError(
+                        f"Conflicting event_id '{event_id}' already exists with different dimensions"
+                    )
+                return False
+            self._conn.execute(
+                """
+                INSERT INTO experiences (event_id, task_class, role, model_id, verification, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (event_id, task_class, role, model_id, verification, now),
+            )
+            return True
+
+    @staticmethod
+    def empty_experience_summary() -> Dict[str, Any]:
+        return {"total": 0, "by_model": [], "by_task_class": [], "by_role": [], "by_verification": [], "by_assignment": []}
+
+    def summarize_experiences(self) -> Dict[str, Any]:
+        """Aggregate experience counts by model, task class, role, and verification outcome."""
+
+        if not self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='experiences'"
+        ).fetchone():
+            return self.empty_experience_summary()
+
+        assignments = self._conn.execute(
+            "SELECT model_id, task_class, role, verification, COUNT(*) AS count FROM experiences "
+            "GROUP BY model_id, task_class, role, verification ORDER BY model_id, task_class, role, verification"
+        ).fetchall()
+        def _group(column: str) -> List[Dict[str, Any]]:
+            rows = self._conn.execute(
+                f"SELECT {column} AS value, COUNT(*) AS count FROM experiences "
+                f"GROUP BY {column} ORDER BY count DESC, value ASC"
+            ).fetchall()
+            return [{"value": r["value"], "count": int(r["count"])} for r in rows]
+
+        total = int(
+            self._conn.execute("SELECT COUNT(*) AS cnt FROM experiences").fetchone()["cnt"]
+        )
+        return {
+            "total": total,
+            "by_assignment": [dict(row) for row in assignments],
+            "by_model": _group("model_id"),
+            "by_task_class": _group("task_class"),
+            "by_role": _group("role"),
+            "by_verification": _group("verification"),
+        }
 
 
 def compute_experiment_run_status(
