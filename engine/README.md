@@ -1,0 +1,136 @@
+# Cost-Aware Router Local Engine (`engine/`)
+
+这是一个面向 **Zed 原生对话多 Agent 协作系统** 的轻量本地确定性引擎。
+
+## 定位与边界
+
+- **不是 ACP Agent**，也不替换 Zed 原生 Agent。
+- **第一版不引入 MCP Server**，通过标准命令行 `car`（或 `python3 -m cost_aware_router.cli`）输出结构化 JSON，供 Zed 原生 Agent 按需调用。
+- **零第三方运行时依赖**，严格兼容本机已验证的 `Python 3.9.6+` 与 `SQLite 3.54.0`。
+- **数据与源码分离**：默认数据目录按操作系统自动选择（macOS 为 `~/Library/Application Support/cost-aware-router/`，Linux 为 `$XDG_DATA_HOME/cost-aware-router/` 或 `~/.local/share/cost-aware-router/`，Windows 为 `%LOCALAPPDATA%\cost-aware-router\`；均可通过 `--data-dir` 覆盖，绝不污染项目目录）。
+- **默认隐私安全**：只记录结构化元数据、验证结果与脱敏摘要；内置基础密钥模式检测，拒绝写入疑似 API Key / Token；默认不保存源代码全文与完整对话原文。
+- **诚实的宿主边界**：在 Zed 原生对话中，本引擎无法拦截宿主主模型请求、读取实时账单或强制中止已发出的原生调用。因此所有原生 Zed 预算检查都会显式标注 `advisory_for_native_zed_calls`。
+
+## 核心模块
+
+| 模块 | 职责 |
+|---|---|
+| `models.py` | 共享数据结构、枚举与常量（含 `blocked` 执行路径、`A`–`F` 实验组、VOI 评估与估/实分离费用快照） |
+| `statistics.py` | 定点数（`USD_SCALE=100_000_000`，`1e-8 USD` 精度）金额换算、Wilson 区间、Beta 与分层收缩后验、非劣效检验、配对二元比较（Wald 差值区间裁剪至 `[-1, 1]` + log-space 精确双侧 McNemar p 值防溢出 + 小样本四字段区分）、P50/P95/CVaR95、EWMA/CUSUM 漂移检测 |
+| `policy.py` | 策略加载、校验、版本快照、SQLite 权威策略单一事实来源（`authoritative_policy` 优先，`active.json` 仅为可重建副本）、自然序（`v10 > v9`）回退及不可进化红线（`frozen_guardrails`） |
+| `budget.py` | 严格 / 受控 / 观察三种预算模式；定点数精准比较 `settled + reserved + upper_bound <= budget`；防低额预留定价绑定校验；超时保留预留 |
+| `ledger.py` | SQLite Schema v2 13 表账本（含 `experiment_runs`/`experiment_items`）；`BEGIN IMMEDIATE` 可重入事务与 `SQLITE_BUSY` 重试；实验项原子领取（`_active_reservation` 持久化绑定）、原子结算、对账与事务内 `run_status` 即时同步（严禁静默截断负余额）；SQLite 权威策略读取（`get_authoritative_policy`） |
+| `decision.py` | 跨学科协作方案 `A`–`E` 价值信息量（VOI）评估（安全红线优先级高于 VOI，不捏造虚假美元损失） |
+| `deliberation.py` | 协议状态机、修复后的 D0 触发规则、分离战略收敛（`strategic_converged`）与行动收敛（`action_converged`）、未收敛后 `tool_verify` 结构化约束与 `finalize` 拒止、Phase 1 提案 `bundle_sha256` 锁定/防篡改校验、四类分歧分类、同源证据去重、匿名化中转、三层合规校验、`decision_hash` 验证绑定与原子 checkpoint 提交 |
+| `capabilities.py` | 基于确定性/人工验证与阶段级贡献归因的贝叶斯 Beta 下界、`(task_class, role)` 分层收缩画像、P95/CVaR95 尾成本与 EWMA/CUSUM 漂移检测 |
+| `routing.py` | Fast Path 短路、VOI 协作评估、保守下界排序与滞回防抖、未知成本中性保守惩罚、strict 预检不通过强制 `blocked` 拒止（`execution_allowed=False`、`selected_models=[]`）、影子模式对比 |
+| `evaluation.py` | 核心指标计算（含验证覆盖率、辩论净增益、估/实费用占比、P95/CVaR95 尾成本与延迟）、`A`–`F` 对照组比较、策略版本过滤 |
+| `evolution.py` | 离线失败诊断、回归候选用例生成、候选策略提议、fail-closed 红线与留出集门禁（强制版本绑定、缺失/非有限指标拦截、未知成本上限、改善死区、非劣效统计）、事务内串行化冷却期晋升、损坏 `active.json` 拒止、跨存储异常回滚与一键回滚 |
+| `experiments.py` | 零付费离线历史回放（`run_offline_replay`）、6 项确定性本地故障注入套件（`run_fault_injection_suite`）、SQLite 持久化可恢复 A–F 批量对照实验运行器（`ExperimentRunner`，含 `needs_reconciliation` 布尔信号、全量成本/超支/未对账预留统计与配对 McNemar 比较） |
+| `recovery.py` | 幂等执行键（兼容历史格式并按 `attempt` 隔离重试）、非模型错误分类、账本健康检查、未完成任务与悬空预留审计 |
+| `cli.py` | 统一 JSON 输出命令行入口（含严格布尔解析与拒止退出码 `2`） |
+
+## 关键安全与可靠性契约
+
+- **严格预检拒止**：`strict` 模式下若存在必需角色但无可用模型、选中模型数少于必需角色数、计划调用超预算或定价缺失，`route` 返回 `execution_path: "blocked"`、`execution_allowed: false`、`selected_models: []`、`proposed_models: [...]`，CLI 退出码为 `2`。
+- **执行前原子领取、预留绑定与跨项守恒、原子结算、对账闭环与未知费用保护**：`ExperimentRunner.resume_run` 通过 `Ledger.try_claim_experiment_item` 在单个 `BEGIN IMMEDIATE` 事务内原子完成 `cost_overrun` 熔断检查、终态/已 `running` 跳过、定点数预算预留（单项 `max_cost_usd`，兼容 `cost_upper_bound_usd`）、写入持久化 `_active_reservation`（`reserved_usd`/`attempt`/`reserved_at`）、置 `status='running'` 与 `attempts + 1`，调用 `executor` 前会剥离内部 `_active_reservation` 键；结算与对账均严格校验 `_active_reservation` 绑定（存在但损坏的 `_active_reservation` 禁止降级为旧数据，同时校验 `attempt` 与 `reserved_usd`），旧数据缺失权威上界时拒绝自动释放，并校验同一实验内其余项已结算与有效预留总额的费用守恒下界（严禁跨项错放或截断负余额），同时在同一事务内通过 `compute_experiment_run_status` 即时同步 `experiment_runs.status`；`resume_run` 结束阶段通过 `Ledger.finalize_experiment_run_snapshot` 在单个写锁事务内重算并落盘最终 `status` 与 `summary`，消除并发对账被旧快照覆盖的窗口。并发恢复或进程在 `running` 阶段崩溃后恢复不会重跑或双扣；存在 `running` 或 `cost_unreconciled` 项时，`resume_run` 顶层显式返回 `"needs_reconciliation": true`（不会被 `budget_exhausted` 遮蔽），`summarize_run` 同时保留既有 `completed` 统计并补充 `protocol_violations_all`、`all_known_actual_cost_usd`、`overrun_cost_usd`、`reserved_unreconciled_usd`（优先读取 `_active_reservation`）、`cost_per_completed_success_usd` 以及配对精确 McNemar 统计比较（`paired_comparisons`，log-space 实现防大样本溢出，并区分 `observed_improvement`、`sample_sufficient`、`statistically_superior` 与 `promotion_eligible`；单测失败写入 `statistical_error` 不中断汇总）。仅在 `OfflineResultMissing`（退回预留、保持 `pending`、不增 `attempts`）或 `ConfirmedNotStartedError`（退回预留、标 `failed`）时释放预留并清除 `_active_reservation`；其余未知异常、非 `dict` 返回或缺失/非法实付 `cost_usd` 一律保留预留并标 `cost_unreconciled`（绝不当 `0` 记账）；缺失/非法上界标 `cost_unknown` 且不调用 executor；实付超上界标 `cost_overrun`、`protocol_violation=True`、整轮置 `budget_violation` 并立即停止。对处于 `running` / `cost_unreconciled` 的项，可通过 `experiment reconcile --outcome completed|not_started|still_unknown` 原子对账、清除或保留 `_active_reservation` 并记录 `experiment_item_reconciled` 审计事件。
+
+  **实验结算与异常恢复**：执行器的附加结果先编码为严格 JSON、校验 UTF-8 并筛查敏感信息；不可保存时改写为降级标记，非法辅助字段不直接绑定 SQLite。结算降级时尝试写入 `experiment_item_persistence_degraded`，对账使用 `experiment_item_reconciled`，普通更新只记录降级说明。审计写入使用保存点，可恢复的审计异常在明细留下 `[audit_missing]`。实验执行器结算失败后，若账本仍可写，保留预留并标记 `settlement_failed`，阻止该实验继续领取任务，直至核实实际费用或确认未启动；`still_unknown` 不解除阻断。正常并发预留和普通未知费用仍占用预算。若数据库完全不可写或执行进程被强制终止，必须先核查 `running` 和上游账单，不能依赖本地账本保证供应商绝不超扣。
+
+  **实验观测**：成功和违规标记接受布尔值、整数 0/1 及字符串 true/false、yes/no、1/0。无效成功标记不计入成功率和配对比较；非法违规标记以 `-1` 表示未知，不计入违规率、成功率及配对比较；附加观测写入失败时记录 `[observation_missing]`；费用不因观测无效而丢弃。
+
+  **暂时性预算阻塞可重新评估（新增）**：`budget_blocked` 不再视为终态。该状态仅表示“预留被并发在途费用拒绝”，并未预留资金、也未调用 executor；后续 `resume_run` 会重新评估它（仅当 payload 中意外存在 `_active_reservation` 时才拒绝重领，以避免重复付费调用），并继续扫描后续可容纳的项而不是整体 `break`。
+- **持久化审议工作流、跨阶段分歧追踪与受限恢复**：`workflow start/next/submit/resolve/verify/finalize/resume` 基于 SQLite checkpoint 持久化状态机，状态过渡记录与 checkpoint（含递增 `revision`）在同一 `BEGIN IMMEDIATE` 事务内原子提交。`start` 幂等不重置；`phase1` 锁摘要写入 `bundle_sha256`；`phase2` 显式传入空或非列表 `proposals` 时拒止（不传 `proposals` 键仍回退校验 `phase1` 提案）；`evaluate_action_convergence` 分离战略收敛（`strategic_converged`）与行动收敛（`action_converged`），战略一致仅在第一步非空、一致且显式声明 `first_step_safe_and_reversible: true` 时才判定 `action_converged=True`，否则返回 `strategic_converged=True`、`action_converged=False`、`verdict="needs_verification"`。工作流在 checkpoint `doc["disagreements"]` 中跨阶段追踪阻塞性分歧（未收敛 `phase2` 自动登记 `D_action_convergence` 设为 `open` + `blocking=True`），并将 `disagreements` 纳入 `decision_hash` 验证指纹；可通过 `tool_verify(result="resolved")`、`phase3`/`phase4` 的 `disagreement_resolutions` 或受限恢复命令 `workflow resolve` 关闭分歧。**所有分歧解决入口（含 `tool_verify`）统一走同一个 `_apply_disagreement_resolutions` 校验器**：严格校验 `resolution` 与每项 `evidence_refs` 为非空非占位字符串（拒绝 `null`/布尔/对象/占位符），禁止重复关闭已解决分歧，`goal_or_risk_preference` 类分歧必须额外提供 `user_confirmation_ref`（`tool_verify` 从 payload 的 `user_confirmation_ref` 读取），仅检查引用格式，不验证消息来源。`workflow resolve` 仅允许在非终态下补交解决依据并记录 `resolved_by`/`resolved_at` 与审计事件，同时递增 `decision_revision` 并自动失效旧验证，要求重新 `verify` 后才允许 `finalize`。**结案检查当前分歧与最新验证**：PHASE2 原始行动分歧经 `workflow resolve` 合法解决后，可在满足其余门禁并重新验证后直接结案：无论从 `PHASE2`、`TOOL_VERIFY`、`PHASE3` 还是 `PHASE4` 尝试 `finalize`，只要仍存在 `blocking=True` 且未 `resolved` 的分歧即抛 `ProtocolError` 拒止；历史阶段提交（如早先的 `tool_verify(result="requires_user_decision")`）仅作为审计记录，不再覆盖之后的 `workflow resolve` 结果，避免“用户已裁决却仍无法结案”。`workflow verify` 禁止在终态（`SYNTHESIS` / `FAILED`）修改验证记录，并绑定 `verified_state`、`verified_decision_revision` 与 `decision_hash`。该工作流仅约束经 CLI 推进的协议状态（`cli_protocol_state_only`），无法拦截绕过 CLI 的 Agent。
+- **决策快照与双模式回放**：`route --record` 与 `shadow --record` 将 `decision_snapshot` 写入任务 `metadata`；`replay --mode historical_replay`（默认）使用当时快照避免未来能力画像泄露，缺快照旧行标记 `legacy_partial`；`--mode current_policy_replay` 按当前画像重算。
+- **并发与事务原子性**：预算预留与事后对账使用 SQLite `BEGIN IMMEDIATE` 事务，避免多线程/多连接超额预留与部分提交；`reconcile_call` 校验 `reservation_id` 任务/调用归属。
+- **防低额预留绕过**：`budget reserve --bind-pricing`（或传入 token 上限参数）按当前策略定价核算最坏情况费用下限，拦截故意填低 `reserved_usd` 的绕过行为。
+- **Fail-Closed 策略门禁、事务串行化激活与 SQLite 单一事实来源**：`policy gate` 强制要求有限数值的 `task_success_rate` 与 `protocol_violation_rate`、限制 `unknown_cost_ratio`、设置最小改善死区、成本下降晋升同时要求通过非劣效检验、账本实验组默认强制绑定 `policy_version`；`activate_policy` 与 `rollback_policy` 将冷却期检查、读取与校验当前 `active.json`、备份原字节、写入快照、更新 `policy_versions`、写审计事件及替换 `active.json` 全部包进同一个 SQLite `BEGIN IMMEDIATE` 事务，且异常时的文件恢复同样在写锁内完成，消除并发同时通过冷却期检查与事务外覆盖竞态。`policy activate --cooldown-hours` 基于 SQLite 直查最新 `policy_activated` 事件（不受最近 500 条限制），缺失或损坏时间戳抛 `PolicyError` 拒绝静默放行；当前 `active.json` 损坏/不可读/校验失败时一律 fail-closed 拒止激活。SQLite 账本是权威策略的单一事实来源，`active.json` 仅为可重建副本：CLI 在账本存在时通过 `get_authoritative_policy()` 读取权威策略并传入 `load_active_or_fallback`，对缺失/损坏/版本或内容不一致的 `active.json` 始终返回权威策略并输出告警；若 SQLite 权威策略读取失败或损坏，除 `recover`/`export-audit`/`init`/`fault-test` 外其余命令 fail-closed 返回退出码 `2`。`recover` 通过同一只读快照检查策略、未完成任务、预算预留和实验明细；缺库报告 `ledger_missing`，不隐式初始化。`cli_authoritative_policy_status` 与 `authoritative_policy_status` 一致。`experiment_attention_items` 列出需关注的实验项，`experiment_balance_mismatch_run_ids` 列出费用不一致的实验。待对账、超支及余额不一致触发 `recovery_required`；单独的 `running`、`cost_unknown` 或 `budget_blocked` 只提示核查。诊断成功返回退出码 0 不代表无需恢复，请检查报告字段。
+
+## 快速使用
+
+### 已部署全局 `car` 启动脚本（推荐）
+
+按根目录 `../README.md` 完成方式 A 部署后，可在任意工作目录直接调用 `car`（脚本使用 `python3 -B` 避免在 Skill 目录生成 `__pycache__`）：
+
+```sh
+car init
+car recover
+car fault-test
+```
+
+### 不安装到系统环境直接运行
+
+```sh
+cd cost-aware-router/engine
+PYTHONPATH=src python3 -B -m cost_aware_router.cli init
+```
+
+常用命令：
+
+```sh
+# 查看当前策略
+PYTHONPATH=src python3 -m cost_aware_router.cli policy show
+
+# 路由一个任务并记录（使用临时或指定数据目录）
+PYTHONPATH=src python3 -m cost_aware_router.cli route \
+  --input '{"task_id":"demo-1","task_class":"high_impact_decision","risk_level":"high","reversible":false,"material_uncertainty":true}' \
+  --models 'model-a,model-b' \
+  --record
+
+# 绑定定价进行防低额绕过的预算预留
+PYTHONPATH=src python3 -m cost_aware_router.cli budget reserve \
+  --task-id demo-1 --model model-a --reserved-usd 0.09 \
+  --max-input-tokens 10000 --max-output-tokens 2000 --bind-pricing
+
+# 对未对账调用补记真实费用并解除 strict 模式阻塞 / 释放关联预留
+PYTHONPATH=src python3 -m cost_aware_router.cli budget reconcile \
+  --call-id call_xxx --cost-usd 0.02 --status completed --no-cost-is-estimated
+
+# 锁定 Phase 1 盲审提案指纹、分类分歧类型，或校验 Phase 3 交叉审查响应
+PYTHONPATH=src python3 -m cost_aware_router.cli validate-deliberation --mode lock-proposals --input '...'
+PYTHONPATH=src python3 -m cost_aware_router.cli validate-deliberation --mode classify-disagreement --input '...'
+PYTHONPATH=src python3 -m cost_aware_router.cli validate-deliberation \
+  --mode phase3 --known-origins 'repo:schema.sql' --input '...'
+
+# 持久化审议工作流（仅约束 CLI 协议状态，非法跳步返回退出码 2）
+PYTHONPATH=src python3 -m cost_aware_router.cli workflow start --input '{"task_id":"wf-1","task_class":"architecture","risk_level":"high","reversible":false,"material_uncertainty":true}'
+PYTHONPATH=src python3 -m cost_aware_router.cli workflow next --task-id wf-1
+PYTHONPATH=src python3 -m cost_aware_router.cli workflow submit --task-id wf-1 --stage phase1 --input '{"proposals":[...]}'
+PYTHONPATH=src python3 -m cost_aware_router.cli workflow submit --task-id wf-1 --stage phase2 --input '{}'
+PYTHONPATH=src python3 -m cost_aware_router.cli workflow verify --task-id wf-1 --status pass --verification-type deterministic --summary 'tests passed'
+PYTHONPATH=src python3 -m cost_aware_router.cli workflow finalize --task-id wf-1 --summary 'done'
+PYTHONPATH=src python3 -m cost_aware_router.cli workflow resume --task-id wf-1
+
+# 零付费离线历史回放（historical_replay 默认使用决策快照；current_policy_replay 使用当前画像）与故障注入自检
+PYTHONPATH=src python3 -m cost_aware_router.cli replay --baseline active --candidate v2 --limit 200 --mode historical_replay
+PYTHONPATH=src python3 -m cost_aware_router.cli fault-test
+
+# 管理 SQLite 持久化可恢复 A-F 批量对照实验（resume 仅接收离线 JSON 结果，不访问网络/不执行代码）
+PYTHONPATH=src python3 -m cost_aware_router.cli experiment create \
+  --name 'ablation-v2' --groups 'A,B,C,D,E' --budget-usd 1.0 --cases '[{"case_id":"c1","summary":"...","max_cost_usd":0.05}]'
+PYTHONPATH=src python3 -m cost_aware_router.cli experiment resume \
+  --run-id exp_xxx --results '[{"case_id":"c1","experiment_group":"A","result":{"success":true,"cost_usd":0.03}}]'
+PYTHONPATH=src python3 -m cost_aware_router.cli experiment reconcile \
+  --run-id exp_xxx --case-id c1 --group A --outcome completed --actual-cost-usd 0.03 --success true
+PYTHONPATH=src python3 -m cost_aware_router.cli experiment list
+PYTHONPATH=src python3 -m cost_aware_router.cli experiment status --run-id exp_xxx
+PYTHONPATH=src python3 -m cost_aware_router.cli experiment summary --run-id exp_xxx
+
+# 对候选策略执行留出集门禁（门禁通过并落库后才允许 activate，支持冷却期控制）
+PYTHONPATH=src python3 -m cost_aware_router.cli policy gate \
+  --candidate-version v2 --baseline-group group_base --candidate-group group_cand --min-samples 10
+PYTHONPATH=src python3 -m cost_aware_router.cli policy activate --version v2 --cooldown-hours 24
+
+# 查看能力画像、评估指标、诊断和恢复状态
+PYTHONPATH=src python3 -m cost_aware_router.cli capabilities
+PYTHONPATH=src python3 -m cost_aware_router.cli evaluate --mode experiments
+PYTHONPATH=src python3 -m cost_aware_router.cli diagnose
+PYTHONPATH=src python3 -m cost_aware_router.cli recover
+```
+
+## 运行测试
+
+```sh
+cd cost-aware-router/engine
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```

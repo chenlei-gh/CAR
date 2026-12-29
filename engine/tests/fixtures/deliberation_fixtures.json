@@ -1,0 +1,94 @@
+{
+  "cases": [
+    {
+      "id": "D-T01",
+      "description": "Low-risk simple variable rename stays D0",
+      "task": {
+        "task_id": "dt01",
+        "task_class": "simple_edit",
+        "risk_level": "low",
+        "reversible": true,
+        "material_uncertainty": false,
+        "deterministic_check_sufficient": true,
+        "existing_disagreement": false
+      },
+      "expected_level": "D0",
+      "expected_roles": []
+    },
+    {
+      "id": "D-T02",
+      "description": "Factual tool schema check settles via tool without debate",
+      "task": {
+        "task_id": "dt02",
+        "task_class": "research",
+        "risk_level": "medium",
+        "reversible": true,
+        "material_uncertainty": true,
+        "deterministic_check_sufficient": true,
+        "existing_disagreement": false
+      },
+      "expected_level": "D0",
+      "expected_roles": []
+    },
+    {
+      "id": "D-T03",
+      "description": "Mutually exclusive architecture choice triggers D2",
+      "task": {
+        "task_id": "dt03",
+        "task_class": "arch_decision",
+        "risk_level": "high",
+        "reversible": false,
+        "material_uncertainty": true,
+        "deterministic_check_sufficient": false,
+        "existing_disagreement": false
+      },
+      "expected_level": "D2",
+      "expected_roles": ["reviewer", "critic"]
+    },
+    {
+      "id": "D-T13",
+      "description": "High-impact irreversible migration with NO existing disagreement still triggers D2 (fixed D0 loophole)",
+      "task": {
+        "task_id": "dt13",
+        "task_class": "high_impact_decision",
+        "risk_level": "high",
+        "reversible": false,
+        "material_uncertainty": true,
+        "deterministic_check_sufficient": false,
+        "existing_disagreement": false
+      },
+      "expected_level": "D2",
+      "expected_roles": ["reviewer", "critic"]
+    },
+    {
+      "id": "D-T14",
+      "description": "High-impact irreversible decision WITH active disagreement escalates to D3",
+      "task": {
+        "task_id": "dt14",
+        "task_class": "high_impact_decision",
+        "risk_level": "high",
+        "reversible": false,
+        "material_uncertainty": true,
+        "deterministic_check_sufficient": false,
+        "existing_disagreement": true
+      },
+      "expected_level": "D3",
+      "expected_roles": ["reviewer", "critic"]
+    },
+    {
+      "id": "D-T15",
+      "description": "Active conflict not solvable by deterministic check uses reviewer + verifier",
+      "task": {
+        "task_id": "dt15",
+        "task_class": "conflict_resolution",
+        "risk_level": "medium",
+        "reversible": true,
+        "material_uncertainty": true,
+        "deterministic_check_sufficient": false,
+        "existing_disagreement": true
+      },
+      "expected_level": "D2",
+      "expected_roles": ["reviewer", "verifier"]
+    }
+  ]
+}

@@ -1,0 +1,2346 @@
+"""SQLite experience, budget, protocol, attribution, and policy ledger.
+
+Privacy defaults:
+- Stores structured metadata, summaries, hashes, and verification outcomes only.
+- Does not store full source files, raw conversation transcripts, or secrets.
+- Performs basic secret-pattern screening before persisting text summaries.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
+
+from .budget import (
+    BudgetDecision,
+    BudgetError,
+    _is_non_negative_number,
+    reservation_action_on_status,
+    validate_reservation_request,
+)
+from .models import (
+    CONTRIBUTION_TYPES,
+    OUTCOME_STATUSES,
+    VERIFICATION_TYPES,
+    BudgetSnapshot,
+    EvidenceItem,
+    utc_now_iso,
+)
+from .statistics import units_to_usd, usd_to_units
+
+SCHEMA_VERSION = 2
+
+
+def _default_data_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "cost-aware-router"
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA")
+        if base:
+            return Path(base) / "cost-aware-router"
+        return Path.home() / "AppData" / "Local" / "cost-aware-router"
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return Path(xdg) / "cost-aware-router"
+    return Path.home() / ".local" / "share" / "cost-aware-router"
+
+
+DEFAULT_DATA_DIR = _default_data_dir()
+DEFAULT_DB_PATH = DEFAULT_DATA_DIR / "ledger.sqlite3"
+
+_SECRET_PATTERNS = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+    re.compile(r"(?i)(api[_-]?key|secret|password|access[_-]?token)\s*[:=]\s*['\"]?[A-Za-z0-9_./+=-]{12,}"),
+)
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    task_class TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    risk_level TEXT NOT NULL,
+    reversible INTEGER NOT NULL,
+    mode TEXT NOT NULL,
+    budget_mode TEXT NOT NULL,
+    task_budget_usd REAL,
+    max_calls INTEGER NOT NULL,
+    execution_path TEXT,
+    deliberation_level TEXT,
+    policy_version TEXT NOT NULL,
+    system_mode TEXT NOT NULL,
+    candidate_models_json TEXT NOT NULL DEFAULT '[]',
+    excluded_models_json TEXT NOT NULL DEFAULT '{}',
+    selection_probabilities_json TEXT NOT NULL DEFAULT '{}',
+    is_exploration INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'open',
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS calls (
+    call_id TEXT PRIMARY KEY,
+    idempotency_key TEXT UNIQUE,
+    task_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    role TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    model_version TEXT,
+    selection_probability REAL,
+    is_exploration INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    cached_tokens INTEGER,
+    cost_usd REAL,
+    cost_is_estimated INTEGER NOT NULL DEFAULT 0,
+    latency_ms INTEGER,
+    protocol_valid INTEGER,
+    compliance_layer TEXT,
+    error_kind TEXT,
+    notes TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY(task_id) REFERENCES tasks(task_id)
+);
+
+CREATE TABLE IF NOT EXISTS budget_reservations (
+    reservation_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    call_id TEXT,
+    model_id TEXT NOT NULL,
+    reserved_usd REAL NOT NULL,
+    settled_usd REAL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(task_id) REFERENCES tasks(task_id)
+);
+
+CREATE TABLE IF NOT EXISTS evidence_items (
+    evidence_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    priority TEXT NOT NULL,
+    claim TEXT NOT NULL,
+    source TEXT NOT NULL,
+    origin_id TEXT NOT NULL,
+    stance TEXT NOT NULL,
+    participant_id TEXT NOT NULL,
+    verified INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(task_id) REFERENCES tasks(task_id)
+);
+
+CREATE TABLE IF NOT EXISTS deliberation_transitions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    from_state TEXT NOT NULL,
+    to_state TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    evidence_ref TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(task_id) REFERENCES tasks(task_id)
+);
+
+CREATE TABLE IF NOT EXISTS outcomes (
+    task_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    verification_type TEXT NOT NULL,
+    first_pass_success INTEGER,
+    rework_required INTEGER,
+    positive_correction INTEGER,
+    negative_flip INTEGER,
+    protocol_violation INTEGER NOT NULL DEFAULT 0,
+    experiment_group TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    recorded_at TEXT NOT NULL,
+    FOREIGN KEY(task_id) REFERENCES tasks(task_id)
+);
+
+CREATE TABLE IF NOT EXISTS attributions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    participant_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    contribution TEXT NOT NULL,
+    evidence_ref TEXT,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(task_id) REFERENCES tasks(task_id)
+);
+
+CREATE TABLE IF NOT EXISTS shadow_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    baseline_policy_version TEXT NOT NULL,
+    candidate_policy_version TEXT NOT NULL,
+    baseline_recommendation_json TEXT NOT NULL,
+    candidate_recommendation_json TEXT NOT NULL,
+    differs INTEGER NOT NULL,
+    diff_summary TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(task_id) REFERENCES tasks(task_id)
+);
+
+CREATE TABLE IF NOT EXISTS policy_versions (
+    version TEXT PRIMARY KEY,
+    parent_version TEXT,
+    status TEXT NOT NULL,
+    policy_json TEXT NOT NULL,
+    evaluation_json TEXT,
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+    checkpoint_key TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    task_id TEXT,
+    severity TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS experiment_runs (
+    run_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    budget_usd REAL,
+    spent_usd REAL NOT NULL DEFAULT 0.0,
+    groups_json TEXT NOT NULL DEFAULT '[]',
+    config_json TEXT NOT NULL DEFAULT '{}',
+    summary_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS experiment_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    case_id TEXT NOT NULL,
+    experiment_group TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    task_id TEXT,
+    cost_usd REAL,
+    latency_ms INTEGER,
+    success INTEGER,
+    protocol_violation INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    result_json TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE(run_id, case_id, experiment_group),
+    FOREIGN KEY(run_id) REFERENCES experiment_runs(run_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_calls_task ON calls(task_id);
+CREATE INDEX IF NOT EXISTS idx_calls_model ON calls(model_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_class ON tasks(task_class);
+CREATE INDEX IF NOT EXISTS idx_attributions_model ON attributions(model_id);
+CREATE INDEX IF NOT EXISTS idx_outcomes_status ON outcomes(status);
+CREATE INDEX IF NOT EXISTS idx_exp_items_run ON experiment_items(run_id, status);
+"""
+
+
+class SecretDetectedError(ValueError):
+    """Raised when text scheduled for persistence appears to contain a secret."""
+
+
+def assert_no_secret(text: str, field_name: str = "text") -> None:
+    if not text:
+        return
+    for pattern in _SECRET_PATTERNS:
+        if pattern.search(text):
+            raise SecretDetectedError(
+                f"Refusing to persist potential secret detected in '{field_name}'"
+            )
+
+
+def assert_no_secret_in_value(value: Any, field_name: str = "payload") -> None:
+    """Recursively screen nested dicts/lists/strings before persisting JSON."""
+    if value is None:
+        return
+    if isinstance(value, str):
+        assert_no_secret(value, field_name)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            assert_no_secret(str(k), f"{field_name}.key")
+            assert_no_secret_in_value(v, f"{field_name}.{k}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            assert_no_secret_in_value(item, f"{field_name}[{idx}]")
+
+
+def _degradation_marker(reason_code: str) -> Dict[str, Any]:
+    """Non-sensitive placeholder persisted in place of unusable auxiliary data."""
+    return {"_persistence": "degraded", "_reason_code": reason_code}
+
+
+def sanitize_text_for_persistence(
+    text: Optional[str],
+    field_name: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Return `(safe_text, degradation_note)` without ever retaining unscreened content.
+
+    Financial settlement must not be rolled back because a free-text field failed secret
+    screening. The original text is discarded and replaced by a fixed marker that names the
+    field only, so no secret material is persisted.
+    """
+    if text is None:
+        return None, None
+    if type(text) is not str:
+        return (
+            f"[omitted: invalid type for {field_name}]",
+            f"{field_name} omitted: expected string.",
+        )
+    if not text:
+        return text, None
+    try:
+        text.encode("utf-8")
+        assert_no_secret(text, field_name)
+    except UnicodeError:
+        return None, f"{field_name} omitted: invalid UTF-8."
+    except SecretDetectedError:
+        return (
+            f"[omitted: potential secret detected in {field_name}]",
+            f"{field_name} omitted after secret screening.",
+        )
+    return text, None
+
+
+def _experiment_flag(value: Any) -> Optional[bool]:
+    if type(value) in (bool, int) and value in (0, 1):
+        return bool(value)
+    if type(value) is str:
+        return {"true": True, "false": False, "1": True, "0": False,
+                "yes": True, "no": False}.get(value.strip().lower())
+    return None
+
+
+def _experiment_fields(task_id, latency, success, violation, message, result):
+    """Prepare SQLite values once, without invoking arbitrary truth conversions."""
+    notes = []
+    message, note = sanitize_text_for_persistence(message, "experiment_item.error_message")
+    if note:
+        notes.append(note)
+    task_id, note = sanitize_text_for_persistence(task_id, "experiment_item.task_id")
+    if note:
+        task_id = None
+        notes.append(note)
+    if latency is not None and not (type(latency) is int and 0 <= latency < 2**63):
+        latency = None
+        notes.append("Invalid latency_ms omitted.")
+    score = _experiment_flag(success)
+    flag = _experiment_flag(violation)
+    if success is not None and score is None:
+        notes.append("Invalid success omitted.")
+    if flag is None:
+        notes.append("Invalid protocol_violation; observation excluded.")
+        score = None
+    encoded = None
+    if result is not None:
+        try:
+            encoded = json.dumps(result, ensure_ascii=False, allow_nan=False)
+            encoded.encode("utf-8")
+            # Screen the exact snapshot that will be bound, not the mutable input.
+            assert_no_secret_in_value(json.loads(encoded), "experiment_item.result")
+        except Exception as exc:
+            reason = "secret_detected" if isinstance(exc, SecretDetectedError) else "not_json_serializable"
+            encoded = json.dumps(_degradation_marker(reason))
+            notes.append("experiment_item.result omitted: " + reason)
+    if notes:
+        message = " ".join([message or "", *notes]).strip()
+    return task_id, latency, score, flag, message, encoded, notes
+
+
+class Ledger:
+    """Thin transactional wrapper over SQLite."""
+
+    def __init__(self, db_path: Optional[Path] = None, *, read_only: bool = False) -> None:
+        self.db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+        if read_only:
+            if not self.db_path.exists():
+                raise FileNotFoundError(f"Ledger database does not exist: {self.db_path}")
+            uri = self.db_path.resolve().as_uri() + "?mode=ro"
+            self._conn = sqlite3.connect(
+                uri,
+                uri=True,
+                timeout=10.0,
+                isolation_level=None,
+            )
+        else:
+            if str(self.db_path) != ":memory:":
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=10.0,
+                isolation_level=None,
+            )
+        self._conn.row_factory = sqlite3.Row
+        self._tx_depth = 0
+        self._conn.execute("PRAGMA busy_timeout = 5000;")
+        self._conn.execute("PRAGMA foreign_keys = ON;")
+        if not read_only:
+            self._conn.execute("PRAGMA journal_mode = WAL;")
+            self.init_schema()
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Re-entrant IMMEDIATE write transaction with bounded SQLITE_BUSY backoff."""
+        if self._tx_depth > 0:
+            self._tx_depth += 1
+            try:
+                yield
+            finally:
+                self._tx_depth -= 1
+            return
+
+        delay = 0.005
+        for attempt in range(25):
+            try:
+                self._conn.execute("BEGIN IMMEDIATE;")
+                break
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < 24:
+                    time.sleep(delay)
+                    delay = min(delay * 1.5, 0.1)
+                    continue
+                raise
+
+        self._tx_depth = 1
+        try:
+            yield
+            self._conn.execute("COMMIT;")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK;")
+            raise
+        finally:
+            self._tx_depth = 0
+
+    def init_schema(self) -> None:
+        self._conn.executescript(SCHEMA_SQL)
+        current_ver = self._conn.execute("PRAGMA user_version;").fetchone()[0]
+        if current_ver < SCHEMA_VERSION:
+            self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> "Ledger":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def health_check(self) -> Tuple[bool, str]:
+        try:
+            row = self._conn.execute("PRAGMA integrity_check;").fetchone()
+            status = row[0] if row else "unknown"
+            return (status == "ok", str(status))
+        except sqlite3.Error as exc:
+            return (False, str(exc))
+
+    def record_task(
+        self,
+        task_id: str,
+        task_class: str,
+        risk_level: str,
+        reversible: bool,
+        mode: str,
+        budget_mode: str,
+        max_calls: int,
+        policy_version: str,
+        system_mode: str,
+        summary: str = "",
+        task_budget_usd: Optional[float] = None,
+        execution_path: Optional[str] = None,
+        deliberation_level: Optional[str] = None,
+        candidate_models: Optional[List[str]] = None,
+        excluded_models: Optional[Dict[str, str]] = None,
+        selection_probabilities: Optional[Dict[str, float]] = None,
+        is_exploration: bool = False,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        assert_no_secret(summary, "summary")
+        assert_no_secret_in_value(metadata, "metadata")
+        if task_budget_usd is not None and not _is_non_negative_number(task_budget_usd):
+            raise BudgetError(f"task_budget_usd must be a finite non-negative number (got {task_budget_usd!r})")
+        now = utc_now_iso()
+        with self.transaction():
+            self._conn.execute(
+                """
+                INSERT INTO tasks (
+                    task_id, created_at, updated_at, task_class, summary, risk_level,
+                    reversible, mode, budget_mode, task_budget_usd, max_calls,
+                    execution_path, deliberation_level, policy_version, system_mode,
+                    candidate_models_json, excluded_models_json,
+                    selection_probabilities_json, is_exploration, status, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    updated_at=excluded.updated_at,
+                    summary=CASE WHEN excluded.summary != '' THEN excluded.summary ELSE tasks.summary END,
+                    risk_level=excluded.risk_level,
+                    reversible=excluded.reversible,
+                    mode=excluded.mode,
+                    budget_mode=excluded.budget_mode,
+                    task_budget_usd=excluded.task_budget_usd,
+                    max_calls=excluded.max_calls,
+                    execution_path=COALESCE(excluded.execution_path, tasks.execution_path),
+                    deliberation_level=COALESCE(excluded.deliberation_level, tasks.deliberation_level),
+                    policy_version=excluded.policy_version,
+                    system_mode=excluded.system_mode,
+                    candidate_models_json=excluded.candidate_models_json,
+                    excluded_models_json=excluded.excluded_models_json,
+                    selection_probabilities_json=excluded.selection_probabilities_json,
+                    is_exploration=excluded.is_exploration,
+                    metadata_json=excluded.metadata_json
+                """,
+                (
+                    task_id,
+                    now,
+                    now,
+                    task_class,
+                    summary,
+                    risk_level,
+                    1 if reversible else 0,
+                    mode,
+                    budget_mode,
+                    task_budget_usd,
+                    max_calls,
+                    execution_path,
+                    deliberation_level,
+                    policy_version,
+                    system_mode,
+                    json.dumps(candidate_models or [], ensure_ascii=False),
+                    json.dumps(excluded_models or {}, ensure_ascii=False),
+                    json.dumps(selection_probabilities or {}, ensure_ascii=False),
+                    1 if is_exploration else 0,
+                    json.dumps(metadata or {}, ensure_ascii=False),
+                ),
+            )
+
+    def reserve_budget(
+        self,
+        reservation_id: str,
+        task_id: str,
+        model_id: str,
+        reserved_usd: float,
+        call_id: Optional[str] = None,
+        enforce_budget: bool = True,
+        pricing: Optional[Dict[str, Any]] = None,
+        max_input_tokens: Optional[int] = None,
+        max_output_tokens: Optional[int] = None,
+        include_reasoning_tokens: Optional[int] = None,
+    ) -> BudgetDecision:
+        if not _is_non_negative_number(reserved_usd):
+            raise BudgetError(f"reserved_usd must be a finite non-negative number (got {reserved_usd!r})")
+
+        with self.transaction():
+            snap = self.get_budget_snapshot(task_id)
+            unlinked_row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM budget_reservations br
+                WHERE br.task_id = ?
+                  AND br.status IN ('in_flight', 'held_pending_reconciliation')
+                  AND (br.call_id IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM calls c WHERE c.call_id = br.call_id
+                  ))
+                """,
+                (task_id,),
+            ).fetchone()
+            active_unlinked = int(unlinked_row["cnt"]) if unlinked_row else 0
+            decision = validate_reservation_request(
+                snap,
+                reserved_usd=reserved_usd,
+                active_unlinked_reservations=active_unlinked,
+                pricing=pricing,
+                model_id=model_id if pricing is not None else None,
+                max_input_tokens=max_input_tokens,
+                max_output_tokens=max_output_tokens,
+                include_reasoning_tokens=include_reasoning_tokens,
+            )
+            if enforce_budget and not decision.allowed:
+                raise BudgetError(decision.reason)
+
+            now = utc_now_iso()
+            self._conn.execute(
+                """
+                INSERT INTO budget_reservations (
+                    reservation_id, task_id, call_id, model_id, reserved_usd,
+                    settled_usd, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, NULL, 'in_flight', ?, ?)
+                """,
+                (reservation_id, task_id, call_id, model_id, round(float(reserved_usd), 8), now, now),
+            )
+        return decision
+
+    def resolve_reservation(
+        self,
+        reservation_id: str,
+        status: str,
+        settled_usd: Optional[float] = None,
+        expected_task_id: Optional[str] = None,
+        expected_call_id: Optional[str] = None,
+    ) -> str:
+        """Update reservation according to safe timeout/settlement rules."""
+        with self.transaction():
+            existing = self._conn.execute(
+                "SELECT * FROM budget_reservations WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()
+            if not existing:
+                raise KeyError(f"Unknown reservation_id: {reservation_id}")
+
+            if expected_task_id is not None and existing["task_id"] != expected_task_id:
+                raise BudgetError(
+                    f"Reservation '{reservation_id}' belongs to task '{existing['task_id']}', "
+                    f"not '{expected_task_id}'"
+                )
+            if (
+                expected_call_id is not None
+                and existing["call_id"] is not None
+                and existing["call_id"] != expected_call_id
+            ):
+                raise BudgetError(
+                    f"Reservation '{reservation_id}' is bound to call '{existing['call_id']}', "
+                    f"not '{expected_call_id}'"
+                )
+
+            if settled_usd is not None and not _is_non_negative_number(settled_usd):
+                raise BudgetError(f"settled_usd must be a finite non-negative number (got {settled_usd!r})")
+
+            action = reservation_action_on_status(status)
+            now = utc_now_iso()
+            if action == "release_and_record_actual":
+                new_status = "settled"
+                if settled_usd is None:
+                    linked_call_id = existing["call_id"]
+                    if linked_call_id:
+                        linked = self._conn.execute(
+                            "SELECT cost_usd FROM calls WHERE call_id = ?",
+                            (linked_call_id,),
+                        ).fetchone()
+                        if linked and linked["cost_usd"] is not None:
+                            settled_usd = float(linked["cost_usd"])
+                    if settled_usd is None:
+                        raise BudgetError(
+                            "Resolving a reservation as 'settled' requires an explicit non-negative "
+                            "settled_usd or a linked call with recorded cost_usd"
+                        )
+                settled_usd = round(float(settled_usd), 8)
+            elif action == "release_full_reservation":
+                new_status = "released"
+                settled_usd = 0.0
+            else:
+                new_status = "held_pending_reconciliation"
+                if settled_usd is not None:
+                    settled_usd = round(float(settled_usd), 8)
+
+            self._conn.execute(
+                """
+                UPDATE budget_reservations
+                SET status = ?, settled_usd = ?, updated_at = ?
+                WHERE reservation_id = ?
+                """,
+                (new_status, settled_usd, now, reservation_id),
+            )
+        return action
+
+    def reconcile_call(
+        self,
+        call_id: str,
+        cost_usd: Optional[float] = None,
+        status: Optional[str] = None,
+        cost_is_estimated: Optional[bool] = None,
+        input_tokens: Optional[int] = None,
+        output_tokens: Optional[int] = None,
+        reasoning_tokens: Optional[int] = None,
+        cached_tokens: Optional[int] = None,
+        notes: Optional[str] = None,
+        reservation_id: Optional[str] = None,
+        reservation_status: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Atomically reconcile an existing call's actual cost/status and linked reservation."""
+        if cost_usd is not None and not _is_non_negative_number(cost_usd):
+            raise BudgetError(f"cost_usd must be a finite non-negative number (got {cost_usd!r})")
+        if notes is not None:
+            assert_no_secret(notes, "reconcile.notes")
+
+        with self.transaction():
+            existing = self._conn.execute(
+                "SELECT * FROM calls WHERE call_id = ?", (call_id,)
+            ).fetchone()
+            if not existing:
+                raise KeyError(f"Unknown call_id: {call_id}")
+
+            new_cost = round(float(cost_usd), 8) if cost_usd is not None else existing["cost_usd"]
+            new_status = status if status is not None else existing["status"]
+            new_est = (
+                (1 if cost_is_estimated else 0)
+                if cost_is_estimated is not None
+                else existing["cost_is_estimated"]
+            )
+            new_in = input_tokens if input_tokens is not None else existing["input_tokens"]
+            new_out = output_tokens if output_tokens is not None else existing["output_tokens"]
+            new_reas = reasoning_tokens if reasoning_tokens is not None else existing["reasoning_tokens"]
+            new_cache = cached_tokens if cached_tokens is not None else existing["cached_tokens"]
+            new_notes = notes if notes is not None else existing["notes"]
+
+            self._conn.execute(
+                """
+                UPDATE calls
+                SET cost_usd = ?, status = ?, cost_is_estimated = ?,
+                    input_tokens = ?, output_tokens = ?, reasoning_tokens = ?,
+                    cached_tokens = ?, notes = ?
+                WHERE call_id = ?
+                """,
+                (
+                    new_cost,
+                    new_status,
+                    new_est,
+                    new_in,
+                    new_out,
+                    new_reas,
+                    new_cache,
+                    new_notes,
+                    call_id,
+                ),
+            )
+
+            resolved_reservations: List[Dict[str, str]] = []
+            target_res_ids: List[str] = []
+            if reservation_id:
+                target_res_ids.append(reservation_id)
+            else:
+                linked_rows = self._conn.execute(
+                    """
+                    SELECT reservation_id FROM budget_reservations
+                    WHERE call_id = ? AND status IN ('in_flight', 'held_pending_reconciliation')
+                    """,
+                    (call_id,),
+                ).fetchall()
+                target_res_ids.extend(r["reservation_id"] for r in linked_rows)
+
+            for rid in target_res_ids:
+                eff_res_status = reservation_status
+                if eff_res_status is None:
+                    if new_status in ("rejected_before_send", "failed_unbilled_confirmed"):
+                        eff_res_status = new_status
+                    elif new_cost is not None:
+                        eff_res_status = "settled"
+                    else:
+                        eff_res_status = new_status
+                action = self.resolve_reservation(
+                    rid,
+                    eff_res_status,
+                    settled_usd=new_cost if eff_res_status == "settled" else None,
+                    expected_task_id=existing["task_id"],
+                    expected_call_id=call_id,
+                )
+                resolved_reservations.append({"reservation_id": rid, "action": action})
+
+            self.log_audit(
+                event_type="call_reconciled",
+                severity="info",
+                task_id=existing["task_id"],
+                detail=f"Reconciled call {call_id} (status={new_status}, cost_usd={new_cost})",
+                payload={"call_id": call_id, "resolved_reservations": resolved_reservations},
+            )
+
+        return {
+            "call_id": call_id,
+            "task_id": existing["task_id"],
+            "status": new_status,
+            "cost_usd": new_cost,
+            "resolved_reservations": resolved_reservations,
+        }
+
+    def record_call(
+        self,
+        call_id: str,
+        task_id: str,
+        role: str,
+        phase: str,
+        model_id: str,
+        status: str,
+        idempotency_key: Optional[str] = None,
+        model_version: Optional[str] = None,
+        selection_probability: Optional[float] = None,
+        is_exploration: bool = False,
+        input_tokens: Optional[int] = None,
+        output_tokens: Optional[int] = None,
+        reasoning_tokens: Optional[int] = None,
+        cached_tokens: Optional[int] = None,
+        cost_usd: Optional[float] = None,
+        cost_is_estimated: bool = False,
+        latency_ms: Optional[int] = None,
+        protocol_valid: Optional[bool] = None,
+        compliance_layer: Optional[str] = None,
+        error_kind: Optional[str] = None,
+        notes: str = "",
+    ) -> bool:
+        """Insert a model call idempotently. Returns False if idempotency_key already exists."""
+        assert_no_secret(notes, "notes")
+        if cost_usd is not None and not _is_non_negative_number(cost_usd):
+            raise BudgetError(f"cost_usd must be a finite non-negative number (got {cost_usd!r})")
+        now = utc_now_iso()
+        try:
+            with self.transaction():
+                self._conn.execute(
+                    """
+                    INSERT INTO calls (
+                        call_id, idempotency_key, task_id, created_at, role, phase,
+                        model_id, model_version, selection_probability, is_exploration,
+                        status, input_tokens, output_tokens, reasoning_tokens, cached_tokens,
+                        cost_usd, cost_is_estimated, latency_ms, protocol_valid,
+                        compliance_layer, error_kind, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        call_id,
+                        idempotency_key,
+                        task_id,
+                        now,
+                        role,
+                        phase,
+                        model_id,
+                        model_version,
+                        selection_probability,
+                        1 if is_exploration else 0,
+                        status,
+                        input_tokens,
+                        output_tokens,
+                        reasoning_tokens,
+                        cached_tokens,
+                        cost_usd,
+                        1 if cost_is_estimated else 0,
+                        latency_ms,
+                        None if protocol_valid is None else (1 if protocol_valid else 0),
+                        compliance_layer,
+                        error_kind,
+                        notes,
+                    ),
+                )
+            return True
+        except sqlite3.IntegrityError as exc:
+            if idempotency_key and "idempotency_key" in str(exc):
+                self.log_audit(
+                    event_type="idempotent_duplicate_call_skipped",
+                    severity="info",
+                    task_id=task_id,
+                    detail=f"Skipped duplicate call with idempotency_key={idempotency_key}",
+                )
+                return False
+            raise
+
+    def get_budget_snapshot(self, task_id: str, pricing_version: str = "unset") -> BudgetSnapshot:
+        task = self._conn.execute(
+            "SELECT budget_mode, task_budget_usd, max_calls FROM tasks WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        if not task:
+            raise KeyError(f"Unknown task_id: {task_id}")
+
+        call_stats = self._conn.execute(
+            """
+            SELECT
+                COUNT(*) AS cnt,
+                COALESCE(SUM(CASE WHEN cost_usd IS NOT NULL THEN cost_usd ELSE 0.0 END), 0.0) AS settled,
+                COALESCE(SUM(CASE WHEN cost_usd IS NOT NULL AND cost_is_estimated = 1 THEN cost_usd ELSE 0.0 END), 0.0) AS estimated_cost,
+                COALESCE(SUM(CASE WHEN cost_usd IS NOT NULL AND cost_is_estimated = 1 THEN 1 ELSE 0 END), 0) AS estimated_calls,
+                COALESCE(SUM(CASE WHEN cost_usd IS NULL AND status IN ('completed', 'timeout', 'unknown') THEN 1 ELSE 0 END), 0) AS unknown_calls
+            FROM calls WHERE task_id = ?
+            """,
+            (task_id,),
+        ).fetchone()
+
+        res_row = self._conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN status IN ('in_flight', 'held_pending_reconciliation') THEN reserved_usd ELSE 0.0 END), 0.0) AS reserved,
+                COALESCE(SUM(CASE
+                    WHEN status = 'settled'
+                     AND settled_usd IS NOT NULL
+                     AND (
+                         call_id IS NULL
+                         OR NOT EXISTS (
+                             SELECT 1 FROM calls c
+                             WHERE c.call_id = budget_reservations.call_id
+                               AND c.cost_usd IS NOT NULL
+                         )
+                     )
+                    THEN settled_usd
+                    ELSE 0.0
+                END), 0.0) AS unlinked_settled
+            FROM budget_reservations
+            WHERE task_id = ?
+            """,
+            (task_id,),
+        ).fetchone()
+
+        total_settled = float(call_stats["settled"]) + float(res_row["unlinked_settled"])
+
+        return BudgetSnapshot(
+            task_id=task_id,
+            budget_mode=task["budget_mode"],
+            task_budget_usd=task["task_budget_usd"],
+            settled_cost_usd=round(total_settled, 8),
+            reserved_cost_usd=round(float(res_row["reserved"]), 8),
+            unknown_cost_calls=int(call_stats["unknown_calls"]),
+            calls_used=int(call_stats["cnt"]),
+            max_calls=int(task["max_calls"]),
+            pricing_version=pricing_version,
+            estimated_cost_usd=round(float(call_stats["estimated_cost"]), 8),
+            estimated_cost_calls=int(call_stats["estimated_calls"]),
+        )
+
+    def record_evidence(self, task_id: str, items: Iterable[EvidenceItem]) -> None:
+        now = utc_now_iso()
+        item_list = list(items)
+        for item in item_list:
+            assert_no_secret(item.claim, "evidence.claim")
+            assert_no_secret(item.source, "evidence.source")
+        with self.transaction():
+            for item in item_list:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO evidence_items (
+                        evidence_id, task_id, priority, claim, source, origin_id,
+                        stance, participant_id, verified, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item.evidence_id,
+                        task_id,
+                        item.priority,
+                        item.claim,
+                        item.source,
+                        item.origin_id,
+                        item.stance,
+                        item.participant_id,
+                        1 if item.verified else 0,
+                        now,
+                    ),
+                )
+
+    def record_transition(
+        self,
+        task_id: str,
+        from_state: str,
+        to_state: str,
+        reason: str,
+        evidence_ref: Optional[str] = None,
+    ) -> None:
+        assert_no_secret(reason, "transition.reason")
+        with self.transaction():
+            self._conn.execute(
+                """
+                INSERT INTO deliberation_transitions (
+                    task_id, from_state, to_state, reason, evidence_ref, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (task_id, from_state, to_state, reason, evidence_ref, utc_now_iso()),
+            )
+
+    def record_outcome(
+        self,
+        task_id: str,
+        status: str,
+        verification_type: str = "none",
+        first_pass_success: Optional[bool] = None,
+        rework_required: Optional[bool] = None,
+        positive_correction: Optional[bool] = None,
+        negative_flip: Optional[bool] = None,
+        protocol_violation: bool = False,
+        experiment_group: Optional[str] = None,
+        summary: str = "",
+    ) -> None:
+        if status not in OUTCOME_STATUSES:
+            raise ValueError(f"Invalid outcome status: {status}")
+        if verification_type not in VERIFICATION_TYPES:
+            raise ValueError(f"Invalid verification_type: {verification_type}")
+        assert_no_secret(summary, "outcome.summary")
+        now = utc_now_iso()
+        with self.transaction():
+            self._conn.execute(
+                """
+                INSERT INTO outcomes (
+                    task_id, status, verification_type, first_pass_success,
+                    rework_required, positive_correction, negative_flip,
+                    protocol_violation, experiment_group, summary, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    status=excluded.status,
+                    verification_type=excluded.verification_type,
+                    first_pass_success=excluded.first_pass_success,
+                    rework_required=excluded.rework_required,
+                    positive_correction=excluded.positive_correction,
+                    negative_flip=excluded.negative_flip,
+                    protocol_violation=excluded.protocol_violation,
+                    experiment_group=COALESCE(excluded.experiment_group, outcomes.experiment_group),
+                    summary=excluded.summary,
+                    recorded_at=excluded.recorded_at
+                """,
+                (
+                    task_id,
+                    status,
+                    verification_type,
+                    _opt_bool(first_pass_success),
+                    _opt_bool(rework_required),
+                    _opt_bool(positive_correction),
+                    _opt_bool(negative_flip),
+                    1 if protocol_violation else 0,
+                    experiment_group,
+                    summary,
+                    now,
+                ),
+            )
+            self._conn.execute(
+                "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?",
+                ("closed" if status != "unverified" else "pending_verification", now, task_id),
+            )
+
+    def record_attribution(
+        self,
+        task_id: str,
+        participant_id: str,
+        role: str,
+        model_id: str,
+        contribution: str,
+        evidence_ref: Optional[str] = None,
+        notes: str = "",
+    ) -> None:
+        if contribution not in CONTRIBUTION_TYPES:
+            raise ValueError(f"Invalid contribution type: {contribution}")
+        assert_no_secret(notes, "attribution.notes")
+        with self.transaction():
+            self._conn.execute(
+                """
+                INSERT INTO attributions (
+                    task_id, participant_id, role, model_id, contribution,
+                    evidence_ref, notes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    participant_id,
+                    role,
+                    model_id,
+                    contribution,
+                    evidence_ref,
+                    notes,
+                    utc_now_iso(),
+                ),
+            )
+
+    def record_shadow_comparison(
+        self,
+        task_id: str,
+        baseline_policy_version: str,
+        candidate_policy_version: str,
+        baseline_recommendation: Dict[str, Any],
+        candidate_recommendation: Dict[str, Any],
+        diff_summary: str,
+    ) -> None:
+        differs = baseline_recommendation != candidate_recommendation
+        with self.transaction():
+            self._conn.execute(
+                """
+                INSERT INTO shadow_logs (
+                    task_id, baseline_policy_version, candidate_policy_version,
+                    baseline_recommendation_json, candidate_recommendation_json,
+                    differs, diff_summary, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    baseline_policy_version,
+                    candidate_policy_version,
+                    json.dumps(baseline_recommendation, ensure_ascii=False, sort_keys=True),
+                    json.dumps(candidate_recommendation, ensure_ascii=False, sort_keys=True),
+                    1 if differs else 0,
+                    diff_summary,
+                    utc_now_iso(),
+                ),
+            )
+
+    def save_policy_version(
+        self,
+        version: str,
+        parent_version: Optional[str],
+        status: str,
+        policy: Dict[str, Any],
+        description: str = "",
+        evaluation: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        now = utc_now_iso()
+        with self.transaction():
+            self._conn.execute(
+                """
+                INSERT INTO policy_versions (
+                    version, parent_version, status, policy_json, evaluation_json,
+                    description, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(version) DO UPDATE SET
+                    status=excluded.status,
+                    policy_json=excluded.policy_json,
+                    evaluation_json=COALESCE(excluded.evaluation_json, policy_versions.evaluation_json),
+                    description=excluded.description,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    version,
+                    parent_version,
+                    status,
+                    json.dumps(policy, ensure_ascii=False),
+                    json.dumps(evaluation, ensure_ascii=False) if evaluation is not None else None,
+                    description,
+                    now,
+                    now,
+                ),
+            )
+
+    def get_policy_version(self, version: str) -> Optional[Dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM policy_versions WHERE version = ?", (version,)
+        ).fetchone()
+        if not row:
+            return None
+        result = dict(row)
+        result["policy"] = json.loads(result.pop("policy_json"))
+        raw_eval = result.pop("evaluation_json")
+        result["evaluation"] = json.loads(raw_eval) if raw_eval else None
+        return result
+
+    def list_policy_versions(self) -> List[Dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT version, parent_version, status, description, created_at, updated_at FROM policy_versions ORDER BY created_at DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def save_checkpoint(
+        self, checkpoint_key: str, task_id: str, stage: str, payload: Dict[str, Any]
+    ) -> None:
+        assert_no_secret_in_value(payload, "checkpoint.payload")
+        with self.transaction():
+            self._conn.execute(
+                """
+                INSERT INTO checkpoints (checkpoint_key, task_id, stage, payload_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(checkpoint_key) DO UPDATE SET
+                    stage=excluded.stage,
+                    payload_json=excluded.payload_json,
+                    updated_at=excluded.updated_at
+                """,
+                (checkpoint_key, task_id, stage, json.dumps(payload, ensure_ascii=False), utc_now_iso()),
+            )
+
+    def get_checkpoint(self, checkpoint_key: str) -> Optional[Dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM checkpoints WHERE checkpoint_key = ?", (checkpoint_key,)
+        ).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        data["payload"] = json.loads(data.pop("payload_json"))
+        return data
+
+    def list_incomplete_tasks(self) -> List[Dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT task_id, task_class, status, budget_mode, execution_path,
+                   deliberation_level, updated_at
+            FROM tasks
+            WHERE status IN ('open', 'pending_verification')
+            ORDER BY updated_at DESC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_held_reservations(self) -> List[Dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM budget_reservations
+            WHERE status IN ('in_flight', 'held_pending_reconciliation')
+            ORDER BY updated_at ASC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def log_audit(
+        self,
+        event_type: str,
+        severity: str,
+        detail: str,
+        task_id: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        assert_no_secret(detail, "audit.detail")
+        assert_no_secret_in_value(payload, "audit.payload")
+        with self.transaction():
+            self._conn.execute(
+                """
+                INSERT INTO audit_events (event_type, task_id, severity, detail, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_type,
+                    task_id,
+                    severity,
+                    detail,
+                    json.dumps(payload or {}, ensure_ascii=False),
+                    utc_now_iso(),
+                ),
+            )
+
+    def list_tasks_with_outcomes(
+        self, task_class: Optional[str] = None, limit: Optional[int] = 200
+    ) -> List[Dict[str, Any]]:
+        query = """
+            SELECT
+                t.*,
+                o.status AS outcome_status,
+                o.verification_type,
+                o.first_pass_success,
+                o.rework_required,
+                o.positive_correction,
+                o.negative_flip,
+                o.protocol_violation,
+                o.experiment_group,
+                o.summary AS outcome_summary,
+                o.recorded_at AS outcome_recorded_at
+            FROM tasks t
+            LEFT JOIN outcomes o ON o.task_id = t.task_id
+        """
+        params: List[Any] = []
+        if task_class:
+            query += " WHERE t.task_class = ?"
+            params.append(task_class)
+        query += " ORDER BY t.created_at DESC, t.rowid DESC"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+        rows = self._conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_calls(
+        self,
+        task_id: Optional[str] = None,
+        model_id: Optional[str] = None,
+        limit: Optional[int] = 500,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if task_id:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if model_id:
+            clauses.append("model_id = ?")
+            params.append(model_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        query = f"SELECT * FROM calls{where} ORDER BY created_at DESC, rowid DESC"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+        rows = self._conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_attributions(self, model_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        if model_id:
+            rows = self._conn.execute(
+                """
+                SELECT a.*, t.task_class, o.verification_type
+                FROM attributions a
+                JOIN tasks t ON t.task_id = a.task_id
+                LEFT JOIN outcomes o ON o.task_id = a.task_id
+                WHERE a.model_id = ?
+                ORDER BY a.created_at DESC, a.id DESC
+                """,
+                (model_id,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT a.*, t.task_class, o.verification_type
+                FROM attributions a
+                JOIN tasks t ON t.task_id = a.task_id
+                LEFT JOIN outcomes o ON o.task_id = a.task_id
+                ORDER BY a.created_at DESC, a.id DESC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_audit_events(self, limit: int = 100) -> List[Dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM audit_events ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def latest_audit_event(self, event_type: str) -> Optional[Dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM audit_events WHERE event_type = ? ORDER BY id DESC LIMIT 1",
+            (event_type,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    # --- Experiment runs & items (Schema v2) ---
+
+    def create_experiment_run(
+        self,
+        run_id: str,
+        name: str,
+        groups: List[str],
+        budget_usd: Optional[float] = None,
+        config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        assert_no_secret(name, "experiment.name")
+        assert_no_secret_in_value(config, "experiment.config")
+        if budget_usd is not None and not _is_non_negative_number(budget_usd):
+            raise BudgetError(f"experiment budget_usd must be finite non-negative (got {budget_usd!r})")
+        now = utc_now_iso()
+        with self.transaction():
+            self._conn.execute(
+                """
+                INSERT INTO experiment_runs (
+                    run_id, name, status, budget_usd, spent_usd, groups_json,
+                    config_json, summary_json, created_at, updated_at
+                ) VALUES (?, ?, 'pending', ?, 0.0, ?, ?, NULL, ?, ?)
+                """,
+                (
+                    run_id,
+                    name,
+                    budget_usd,
+                    json.dumps(list(groups), ensure_ascii=False),
+                    json.dumps(config or {}, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+        return self.get_experiment_run(run_id)  # type: ignore[return-value]
+
+    def get_experiment_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM experiment_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        data["groups"] = json.loads(data.pop("groups_json"))
+        data["config"] = json.loads(data.pop("config_json"))
+        raw_summary = data.pop("summary_json")
+        data["summary"] = json.loads(raw_summary) if raw_summary else None
+        return data
+
+    def list_experiment_runs(self, limit: int = 50) -> List[Dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM experiment_runs ORDER BY created_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        results = []
+        for row in rows:
+            data = dict(row)
+            data["groups"] = json.loads(data.pop("groups_json"))
+            data["config"] = json.loads(data.pop("config_json"))
+            raw_summary = data.pop("summary_json")
+            data["summary"] = json.loads(raw_summary) if raw_summary else None
+            results.append(data)
+        return results
+
+    def try_reserve_experiment_budget(
+        self,
+        run_id: str,
+        reserve_usd: float,
+    ) -> Tuple[bool, float, Optional[float]]:
+        """Atomically check and reserve reserve_usd in integer units inside BEGIN IMMEDIATE.
+
+        Returns (reserved, spent_usd_after, budget_usd).
+        """
+        if not _is_non_negative_number(reserve_usd):
+            raise BudgetError(
+                f"reserve_usd must be finite non-negative (got {reserve_usd!r})"
+            )
+        reserve_units = usd_to_units(float(reserve_usd))
+        now = utc_now_iso()
+        with self.transaction():
+            row = self._conn.execute(
+                "SELECT budget_usd, spent_usd FROM experiment_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if not row:
+                raise KeyError(f"Unknown experiment run_id: {run_id}")
+            spent_units = usd_to_units(float(row["spent_usd"] or 0.0))
+            raw_budget = row["budget_usd"]
+            budget_usd = float(raw_budget) if raw_budget is not None else None
+            budget_units = usd_to_units(budget_usd) if budget_usd is not None else None
+            projected_units = spent_units + reserve_units
+            if budget_units is not None and projected_units > budget_units:
+                return (False, units_to_usd(spent_units), budget_usd)
+            self._conn.execute(
+                "UPDATE experiment_runs SET spent_usd = ?, updated_at = ? WHERE run_id = ?",
+                (units_to_usd(projected_units), now, run_id),
+            )
+            return (True, units_to_usd(projected_units), budget_usd)
+
+    def get_authoritative_policy(self) -> Optional[Dict[str, Any]]:
+        """Return authoritative policy metadata & body from SQLite (audit-backed).
+
+        Returns None only when no authoritative policy exists yet. If an audit event
+        references a version whose policy_versions row is missing or corrupted, returns
+        a dict with `policy=None` and a non-empty `error` so callers can fail closed.
+        """
+        row = self._conn.execute(
+            """
+            SELECT event_type, payload_json FROM audit_events
+            WHERE event_type IN ('policy_activated', 'policy_rolled_back')
+            ORDER BY id DESC LIMIT 1
+            """
+        ).fetchone()
+        target_ver: Optional[str] = None
+        source = "policy_versions"
+        if row:
+            try:
+                payload = json.loads(row["payload_json"]) if row["payload_json"] else {}
+            except json.JSONDecodeError as exc:
+                return {
+                    "version": None,
+                    "policy": None,
+                    "source": "audit_event",
+                    "error": f"Corrupted audit payload for {row['event_type']}: {exc}",
+                }
+            if isinstance(payload, dict):
+                key = "target_version" if row["event_type"] == "policy_rolled_back" else "version"
+                ver = payload.get(key)
+                if ver:
+                    target_ver = str(ver)
+                    source = "audit_event"
+
+        if target_ver is not None:
+            pv_row = self._conn.execute(
+                "SELECT version, policy_json FROM policy_versions WHERE version = ?",
+                (target_ver,),
+            ).fetchone()
+            if not pv_row:
+                return {
+                    "version": target_ver,
+                    "policy": None,
+                    "source": source,
+                    "error": f"Authoritative policy version '{target_ver}' missing from policy_versions table.",
+                }
+        else:
+            pv_row = self._conn.execute(
+                "SELECT version, policy_json FROM policy_versions WHERE status = 'active' ORDER BY updated_at DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+            if not pv_row:
+                return None
+
+        ver_str = str(pv_row["version"])
+        try:
+            policy_obj = json.loads(pv_row["policy_json"])
+        except json.JSONDecodeError as exc:
+            return {
+                "version": ver_str,
+                "policy": None,
+                "source": source,
+                "error": f"Authoritative policy JSON for '{ver_str}' corrupted: {exc}",
+            }
+        if not isinstance(policy_obj, dict):
+            return {
+                "version": ver_str,
+                "policy": None,
+                "source": source,
+                "error": f"Authoritative policy JSON for '{ver_str}' is not a JSON object.",
+            }
+        return {
+            "version": ver_str,
+            "policy": policy_obj,
+            "source": source,
+            "error": None,
+        }
+
+    def latest_authoritative_policy_version(self) -> Optional[str]:
+        """Return the latest committed active policy version from SQLite (audit-backed)."""
+        auth = self.get_authoritative_policy()
+        return auth.get("version") if auth else None
+
+    def _refresh_experiment_run_status_locked(
+        self,
+        run_id: str,
+        *,
+        budget_violation: bool = False,
+        budget_exhausted: bool = False,
+    ) -> str:
+        rows = self._conn.execute(
+            "SELECT status FROM experiment_items WHERE run_id = ?",
+            (run_id,),
+        ).fetchall()
+        status = compute_experiment_run_status(
+            [{"status": str(r["status"])} for r in rows],
+            budget_violation=budget_violation,
+            budget_exhausted=budget_exhausted,
+        )
+        self._conn.execute(
+            "UPDATE experiment_runs SET status = ?, updated_at = ? WHERE run_id = ?",
+            (status, utc_now_iso(), run_id),
+        )
+        return status
+
+    def experiment_balance_matches(self, run_id: str) -> bool:
+        row = self._conn.execute("SELECT spent_usd FROM experiment_runs WHERE run_id=?", (run_id,)).fetchone()
+        if not row or not _is_non_negative_number(row[0]):
+            return False
+        total = 0
+        try:
+            for status, cost, raw, attempts in self._conn.execute(
+                "SELECT status, cost_usd, payload_json, attempts FROM experiment_items WHERE run_id=?", (run_id,)
+            ):
+                if status in ("running", "cost_unreconciled"):
+                    payload = json.loads(raw)
+                    if "_active_reservation" in payload:
+                        reservation = payload["_active_reservation"]
+                        if reservation.get("attempt", attempts) != attempts:
+                            return False
+                        cost = reservation["reserved_usd"]
+                    else:
+                        cost = payload.get("max_cost_usd", payload.get("cost_upper_bound_usd"))
+                elif status not in ("completed", "cost_overrun") and cost is None:
+                    continue
+                if not _is_non_negative_number(cost):
+                    return False
+                total += usd_to_units(cost)
+            return total == usd_to_units(row[0])
+        except (ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError):
+            return False
+
+    @contextmanager
+    def guard_experiment_settlement(self, run_id, case_id, group, attempt):
+        """After a failed transaction retain the reservation and block new claims until reconciliation."""
+        try:
+            yield
+        except BaseException:
+            with self.transaction():
+                self._conn.execute(
+                    "UPDATE experiment_items SET status='cost_unreconciled', error_message='settlement_failed' "
+                    "WHERE run_id=? AND case_id=? AND experiment_group=? AND attempts=? AND status='running'",
+                    (run_id, case_id, group, attempt),
+                )
+                self._refresh_experiment_run_status_locked(run_id)
+            raise
+
+    def _store_experiment_observation(self, key, task_id, latency, score, result_json, notes):
+        self._conn.execute("SAVEPOINT experiment_observation")
+        try:
+            self._conn.execute(
+                "UPDATE experiment_items SET task_id=?, latency_ms=?, success=?, result_json=? "
+                "WHERE run_id=? AND case_id=? AND experiment_group=?",
+                (task_id, latency, score, result_json, *key),
+            )
+        except (sqlite3.Error, OverflowError, UnicodeError):
+            self._conn.execute("ROLLBACK TO experiment_observation")
+            notes.append("Observation unavailable.")
+            self._conn.execute(
+                "UPDATE experiment_items SET error_message=COALESCE(error_message, '') || ' [observation_missing]' "
+                "WHERE run_id=? AND case_id=? AND experiment_group=?", key,
+            )
+        self._conn.execute("RELEASE experiment_observation")
+
+    def _experiment_audit(self, key, **event):
+        # Keep recoverable audit errors local to the savepoint. A lost outer
+        # transaction must still propagate to the settlement guard.
+        self._conn.execute("SAVEPOINT experiment_audit")
+        try:
+            self.log_audit(**event)
+        except Exception:
+            self._conn.execute("ROLLBACK TO experiment_audit")
+            self._conn.execute(
+                "UPDATE experiment_items SET error_message=COALESCE(error_message, '') || ' [audit_missing]' "
+                "WHERE run_id=? AND case_id=? AND experiment_group=?", key,
+            )
+        self._conn.execute("RELEASE experiment_audit")
+
+    def try_claim_experiment_item(
+        self,
+        run_id: str,
+        case_id: str,
+        experiment_group: str,
+        reserve_usd: float,
+        max_retries: int = 1,
+        skip_statuses: Optional[Sequence[str]] = None,
+    ) -> Tuple[str, int, float, Optional[float]]:
+        """Atomically claim an experiment item and reserve its cost upper bound in one transaction.
+
+        Persists `_active_reservation` inside `payload_json` bound to `attempts`, so later
+        settlement/reconciliation cannot release an arbitrary caller-supplied amount.
+        """
+        if not _is_non_negative_number(reserve_usd):
+            raise BudgetError(
+                f"reserve_usd must be finite non-negative (got {reserve_usd!r})"
+            )
+        reserve_units = usd_to_units(float(reserve_usd))
+        reserve_rounded = units_to_usd(reserve_units)
+        eff_skip = set(
+            skip_statuses
+            if skip_statuses is not None
+            else (
+                "completed",
+                "budget_blocked",
+                "cost_unknown",
+                "cost_unreconciled",
+                "cost_overrun",
+                "running",
+            )
+        )
+        now = utc_now_iso()
+        with self.transaction():
+            run_row = self._conn.execute(
+                "SELECT budget_usd, spent_usd FROM experiment_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if not run_row:
+                raise KeyError(f"Unknown experiment run_id: {run_id}")
+            item_row = self._conn.execute(
+                """
+                SELECT status, attempts, payload_json FROM experiment_items
+                WHERE run_id = ? AND case_id = ? AND experiment_group = ?
+                """,
+                (run_id, case_id, experiment_group),
+            ).fetchone()
+            if not item_row:
+                raise KeyError(
+                    f"Unknown experiment item: run_id={run_id}, case_id={case_id}, group={experiment_group}"
+                )
+
+            spent_units = usd_to_units(float(run_row["spent_usd"] or 0.0))
+            raw_budget = run_row["budget_usd"]
+            budget_usd = float(raw_budget) if raw_budget is not None else None
+            budget_units = usd_to_units(budget_usd) if budget_usd is not None else None
+            cur_status = str(item_row["status"])
+            cur_attempts = int(item_row["attempts"])
+
+            overrun_row = self._conn.execute(
+                "SELECT 1 FROM experiment_items WHERE run_id = ? AND status = 'cost_overrun' LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            if overrun_row:
+                return ("halted_overrun", cur_attempts, units_to_usd(spent_units), budget_usd)
+
+            if self._conn.execute(
+                "SELECT 1 FROM experiment_items WHERE run_id=? AND status='cost_unreconciled' "
+                "AND error_message LIKE 'settlement_failed%' LIMIT 1", (run_id,),
+            ).fetchone():
+                return ("halted_settlement", cur_attempts, units_to_usd(spent_units), budget_usd)
+            if not self.experiment_balance_matches(run_id):
+                raise BudgetError("Experiment balance mismatch; reconcile before claiming more work.")
+
+            if cur_status in eff_skip or (cur_status == "failed" and cur_attempts > max_retries):
+                return ("skip", cur_attempts, units_to_usd(spent_units), budget_usd)
+
+            payload = json.loads(item_row["payload_json"]) if item_row["payload_json"] else {}
+            if not isinstance(payload, dict):
+                payload = {}
+
+            if cur_status == "budget_blocked" and "_active_reservation" in payload:
+                # A denied reservation never reserved funds and never invoked the executor, so
+                # re-evaluation is normally safe. Refuse to re-claim if an active reservation is
+                # present anyway, to avoid risking a duplicate paid call.
+                return ("skip", cur_attempts, units_to_usd(spent_units), budget_usd)
+
+            projected_units = spent_units + reserve_units
+            if budget_units is not None and projected_units > budget_units:
+                self._conn.execute(
+                    """
+                    UPDATE experiment_items
+                    SET status = 'budget_blocked', error_message = ?, updated_at = ?
+                    WHERE run_id = ? AND case_id = ? AND experiment_group = ?
+                    """,
+                    (
+                        f"Atomic pre-execution budget reservation denied for upper bound "
+                        f"${reserve_rounded:.8f} (spent ${units_to_usd(spent_units):.8f} of "
+                        f"budget ${budget_usd}); item will be re-evaluated on the next resume.",
+                        now,
+                        run_id,
+                        case_id,
+                        experiment_group,
+                    ),
+                )
+                self._refresh_experiment_run_status_locked(run_id, budget_exhausted=True)
+                return ("budget_blocked", cur_attempts, units_to_usd(spent_units), budget_usd)
+
+            next_attempt = cur_attempts + 1
+            payload["_active_reservation"] = {
+                "reserved_usd": reserve_rounded,
+                "attempt": next_attempt,
+                "reserved_at": now,
+            }
+            self._conn.execute(
+                "UPDATE experiment_runs SET spent_usd = ?, updated_at = ? WHERE run_id = ?",
+                (units_to_usd(projected_units), now, run_id),
+            )
+            self._conn.execute(
+                """
+                UPDATE experiment_items
+                SET status = 'running', attempts = ?, error_message = NULL,
+                    payload_json = ?, updated_at = ?
+                WHERE run_id = ? AND case_id = ? AND experiment_group = ?
+                """,
+                (next_attempt, json.dumps(payload, ensure_ascii=False), now, run_id, case_id, experiment_group),
+            )
+            self._refresh_experiment_run_status_locked(run_id)
+            return ("claimed", next_attempt, units_to_usd(projected_units), budget_usd)
+
+    def settle_experiment_item(
+        self,
+        run_id: str,
+        case_id: str,
+        experiment_group: str,
+        reserved_usd: float,
+        expected_attempts: int,
+        new_status: str,
+        actual_cost_usd: Optional[float] = None,
+        new_attempts: Optional[int] = None,
+        task_id: Optional[str] = None,
+        latency_ms: Optional[int] = None,
+        success: Optional[bool] = None,
+        protocol_violation: bool = False,
+        error_message: Optional[str] = None,
+        result: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        """Atomically settle spent_usd and update a claimed 'running' item in one transaction.
+
+        Financial facts (status, cost, attempts) are persisted even when auxiliary result data
+        cannot be screened or serialized: unsafe/unserializable content is replaced by a
+        non-sensitive marker rather than rolling back the settlement transaction.
+        """
+        if not _is_non_negative_number(reserved_usd):
+            raise BudgetError(f"reserved_usd must be finite non-negative (got {reserved_usd!r})")
+        if actual_cost_usd is not None and not _is_non_negative_number(actual_cost_usd):
+            raise BudgetError(f"actual_cost_usd must be finite non-negative (got {actual_cost_usd!r})")
+        (safe_task_id, safe_latency_ms, safe_success, protocol_violation,
+         safe_error_message, result_json, degradation_notes) = _experiment_fields(
+            task_id, latency_ms, success, protocol_violation, error_message, result
+        )
+        caller_reserved_units = usd_to_units(float(reserved_usd))
+        now = utc_now_iso()
+        with self.transaction():
+            run_row = self._conn.execute(
+                "SELECT spent_usd FROM experiment_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if not run_row:
+                raise KeyError(f"Unknown experiment run_id: {run_id}")
+            item_row = self._conn.execute(
+                """
+                SELECT status, attempts, payload_json FROM experiment_items
+                WHERE run_id = ? AND case_id = ? AND experiment_group = ?
+                """,
+                (run_id, case_id, experiment_group),
+            ).fetchone()
+            if not item_row:
+                raise KeyError(
+                    f"Unknown experiment item: run_id={run_id}, case_id={case_id}, group={experiment_group}"
+                )
+            if str(item_row["status"]) != "running" or int(item_row["attempts"]) != int(expected_attempts):
+                raise RuntimeError(
+                    f"Experiment item settlement conflict for {run_id}/{case_id}:{experiment_group}: "
+                    f"expected status='running' attempts={expected_attempts}, "
+                    f"got status={item_row['status']!r} attempts={item_row['attempts']}."
+                )
+
+            payload = json.loads(item_row["payload_json"]) if item_row["payload_json"] else {}
+            if not isinstance(payload, dict):
+                payload = {}
+            if "_active_reservation" in payload:
+                active_res = payload.get("_active_reservation")
+                if not isinstance(active_res, dict) or not _is_non_negative_number(active_res.get("reserved_usd")):
+                    raise BudgetError(
+                        f"Corrupted _active_reservation settling {run_id}/{case_id}:{experiment_group}; "
+                        "refusing to trust caller reserved_usd."
+                    )
+                res_attempt = active_res.get("attempt")
+                if res_attempt is not None:
+                    if isinstance(res_attempt, bool) or not isinstance(res_attempt, int) or int(res_attempt) != int(expected_attempts):
+                        raise BudgetError(
+                            f"Active reservation attempt mismatch for {run_id}/{case_id}:{experiment_group}: "
+                            f"ledger={res_attempt!r}, expected={expected_attempts}."
+                        )
+                reserved_units = usd_to_units(float(active_res["reserved_usd"]))
+                if caller_reserved_units != reserved_units:
+                    raise BudgetError(
+                        f"Reservation amount mismatch for {run_id}/{case_id}:{experiment_group}: "
+                        f"caller={units_to_usd(caller_reserved_units):.8f}, "
+                        f"ledger={units_to_usd(reserved_units):.8f}."
+                    )
+            else:
+                reserved_units = caller_reserved_units
+
+            spent_units = usd_to_units(float(run_row["spent_usd"] or 0.0))
+            if actual_cost_usd is not None:
+                delta_units = usd_to_units(float(actual_cost_usd)) - reserved_units
+            elif new_status in ("pending", "failed"):
+                # Explicit zero-spend refund (OfflineResultMissing / ConfirmedNotStartedError)
+                delta_units = -reserved_units
+            else:
+                # Unknown/unreconciled outcome retains reservation.
+                delta_units = 0
+
+            new_units = spent_units + delta_units
+            if new_units < 0:
+                raise BudgetError(
+                    f"Ledger conservation violation settling {run_id}/{case_id}:{experiment_group}: "
+                    f"spent_usd ({units_to_usd(spent_units):.8f}) + delta ({units_to_usd(delta_units):.8f}) < 0."
+                )
+            new_spent = units_to_usd(new_units)
+            eff_attempts = int(expected_attempts if new_attempts is None else new_attempts)
+
+            # Retain _active_reservation while status remains unreconciled; clear once settled/released.
+            if new_status != "cost_unreconciled":
+                payload.pop("_active_reservation", None)
+
+            self._conn.execute(
+                "UPDATE experiment_runs SET spent_usd = ?, updated_at = ? WHERE run_id = ?",
+                (new_spent, now, run_id),
+            )
+            self._conn.execute(
+                """
+                UPDATE experiment_items
+                SET status = ?, attempts = ?, cost_usd = ?, success = NULL, protocol_violation = ?,
+                    error_message = ?, payload_json = ?, updated_at = ?
+                WHERE run_id = ? AND case_id = ? AND experiment_group = ?
+                """,
+                (
+                    new_status, eff_attempts,
+                    round(float(actual_cost_usd), 8) if actual_cost_usd is not None else None,
+                    -1 if protocol_violation is None else int(protocol_violation), safe_error_message,
+                    json.dumps(payload, ensure_ascii=False),
+                    now,
+                    run_id,
+                    case_id,
+                    experiment_group,
+                ),
+            )
+            self._store_experiment_observation(
+                (run_id, case_id, experiment_group),
+                safe_task_id, safe_latency_ms, safe_success, result_json, degradation_notes,
+            )
+            self._refresh_experiment_run_status_locked(run_id)
+            if degradation_notes:
+                self._experiment_audit(
+                    (run_id, case_id, experiment_group),
+                    event_type="experiment_item_persistence_degraded",
+                    severity="warning",
+                    detail=f"Degraded persistence settling {run_id}/{case_id}:{experiment_group}; financial facts preserved.",
+                    payload={
+                        "run_id": run_id,
+                        "case_id": case_id,
+                        "experiment_group": experiment_group,
+                        "new_status": new_status,
+                        "notes": degradation_notes,
+                    },
+                )
+            return new_spent
+
+    def reconcile_experiment_item(
+        self,
+        run_id: str,
+        case_id: str,
+        experiment_group: str,
+        outcome: str,
+        actual_cost_usd: Optional[float] = None,
+        reserved_usd: Optional[float] = None,
+        success: Optional[bool] = None,
+        latency_ms: Optional[int] = None,
+        protocol_violation: bool = False,
+        error_message: Optional[str] = None,
+        result: Optional[Dict[str, Any]] = None,
+        task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Atomically reconcile a 'running' or 'cost_unreconciled' experiment item.
+
+        Uses the ledger-persisted `_active_reservation` as source of truth when present.
+        Caller-supplied `reserved_usd` is validated for consistency rather than blindly trusted,
+        negative balances raise BudgetError instead of clamping to zero, and `experiment_runs.status`
+        is recomputed inside the same transaction.
+        """
+        if outcome not in ("completed", "not_started", "still_unknown"):
+            raise ValueError(f"Invalid reconcile outcome: {outcome!r}")
+        if outcome == "completed" and not _is_non_negative_number(actual_cost_usd):
+            raise BudgetError("completed reconciliation requires finite non-negative actual_cost_usd.")
+        if reserved_usd is not None and not _is_non_negative_number(reserved_usd):
+            raise BudgetError(f"reserved_usd must be finite non-negative (got {reserved_usd!r})")
+        (safe_task_id, safe_latency_ms, safe_success, protocol_violation,
+         safe_error_message, result_json, degradation_notes) = _experiment_fields(
+            task_id, latency_ms, success, protocol_violation, error_message, result
+        )
+        now = utc_now_iso()
+        with self.transaction():
+            run_row = self._conn.execute(
+                "SELECT spent_usd, budget_usd FROM experiment_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if not run_row:
+                raise KeyError(f"Unknown experiment run_id: {run_id}")
+            item_row = self._conn.execute(
+                """
+                SELECT * FROM experiment_items
+                WHERE run_id = ? AND case_id = ? AND experiment_group = ?
+                """,
+                (run_id, case_id, experiment_group),
+            ).fetchone()
+            if not item_row:
+                raise KeyError(
+                    f"Unknown experiment item: run_id={run_id}, case_id={case_id}, group={experiment_group}"
+                )
+            cur_status = str(item_row["status"])
+            if cur_status not in ("running", "cost_unreconciled"):
+                raise RuntimeError(
+                    f"Cannot reconcile item {run_id}/{case_id}:{experiment_group} in status={cur_status!r} "
+                    "(only 'running' or 'cost_unreconciled' items are eligible)."
+                )
+
+            payload = json.loads(item_row["payload_json"]) if item_row["payload_json"] else {}
+            if not isinstance(payload, dict):
+                payload = {}
+            item_attempts = int(item_row["attempts"])
+
+            if "_active_reservation" in payload:
+                active_res = payload.get("_active_reservation")
+                if not isinstance(active_res, dict) or not _is_non_negative_number(active_res.get("reserved_usd")):
+                    raise BudgetError(
+                        f"Corrupted _active_reservation for {run_id}/{case_id}:{experiment_group}; "
+                        "refusing legacy fallback."
+                    )
+                res_attempt = active_res.get("attempt")
+                if res_attempt is not None:
+                    if isinstance(res_attempt, bool) or not isinstance(res_attempt, int) or int(res_attempt) != item_attempts:
+                        raise BudgetError(
+                            f"Active reservation attempt mismatch for {run_id}/{case_id}:{experiment_group}: "
+                            f"ledger={res_attempt!r}, item_attempts={item_attempts}."
+                        )
+                upper_units = usd_to_units(float(active_res["reserved_usd"]))
+                upper_usd = units_to_usd(upper_units)
+                reservation_source = "ledger_active_reservation"
+                if reserved_usd is not None:
+                    caller_units = usd_to_units(float(reserved_usd))
+                    if caller_units != upper_units:
+                        raise BudgetError(
+                            f"Reconcile reserved_usd mismatch for {run_id}/{case_id}:{experiment_group}: "
+                            f"caller={units_to_usd(caller_units):.8f}, ledger={upper_usd:.8f}."
+                        )
+            else:
+                reservation_source = "legacy_payload_bound"
+                raw_upper = payload.get("max_cost_usd")
+                if raw_upper is None and "cost_upper_bound_usd" in payload:
+                    raw_upper = payload.get("cost_upper_bound_usd")
+                if not _is_non_negative_number(raw_upper):
+                    raise BudgetError(
+                        f"Cannot determine authoritative reserved upper bound for legacy item "
+                        f"{run_id}/{case_id}:{experiment_group}; refusing automatic reservation release."
+                    )
+                upper_units = usd_to_units(float(raw_upper))
+                upper_usd = units_to_usd(upper_units)
+                if reserved_usd is not None:
+                    caller_units = usd_to_units(float(reserved_usd))
+                    if caller_units != upper_units:
+                        raise BudgetError(
+                            f"Legacy reconcile reserved_usd mismatch for {run_id}/{case_id}:{experiment_group}: "
+                            f"caller={units_to_usd(caller_units):.8f}, payload_bound={upper_usd:.8f}."
+                        )
+
+            # Compute minimum committed spend owned by all OTHER items in the same run
+            # so this reconciliation can never eat into another item's settled cost or active reservation.
+            other_rows = self._conn.execute(
+                """
+                SELECT case_id, experiment_group, status, cost_usd, payload_json
+                FROM experiment_items
+                WHERE run_id = ? AND NOT (case_id = ? AND experiment_group = ?)
+                """,
+                (run_id, case_id, experiment_group),
+            ).fetchall()
+            other_committed_units = 0
+            for orow in other_rows:
+                ost = str(orow["status"])
+                if ost in ("completed", "cost_overrun") and _is_non_negative_number(orow["cost_usd"]):
+                    other_committed_units += usd_to_units(float(orow["cost_usd"]))
+                elif ost in ("running", "cost_unreconciled"):
+                    o_payload = json.loads(orow["payload_json"]) if orow["payload_json"] else {}
+                    if isinstance(o_payload, dict):
+                        o_res = o_payload.get("_active_reservation")
+                        o_ub = o_res.get("reserved_usd") if isinstance(o_res, dict) else None
+                        if o_ub is None:
+                            o_ub = o_payload.get("max_cost_usd")
+                        if o_ub is None and "cost_upper_bound_usd" in o_payload:
+                            o_ub = o_payload.get("cost_upper_bound_usd")
+                        if _is_non_negative_number(o_ub):
+                            other_committed_units += usd_to_units(float(o_ub))
+
+            spent_units = usd_to_units(float(run_row["spent_usd"] or 0.0))
+
+            if outcome == "completed":
+                actual_units = usd_to_units(float(actual_cost_usd))
+                actual_rounded = units_to_usd(actual_units)
+                delta_units = actual_units - upper_units
+                new_units = spent_units + delta_units
+                min_allowed_units = other_committed_units + actual_units
+                if new_units < 0 or new_units < min_allowed_units:
+                    raise BudgetError(
+                        f"Ledger conservation violation reconciling {run_id}/{case_id}:{experiment_group}: "
+                        f"new spent_usd ({units_to_usd(new_units):.8f}) would drop below committed floor "
+                        f"({units_to_usd(min_allowed_units):.8f})."
+                    )
+                new_spent = units_to_usd(new_units)
+                overrun = actual_units > upper_units
+                new_status = "cost_overrun" if overrun else "completed"
+                eff_violation = True if overrun else protocol_violation
+                eff_msg = safe_error_message or (
+                    f"Reconciled actual cost (${actual_rounded:.8f}) exceeded reserved upper bound (${upper_usd:.8f})."
+                    if overrun
+                    else None
+                )
+                eff_cost: Optional[float] = actual_rounded
+                payload.pop("_active_reservation", None)
+            elif outcome == "not_started":
+                new_units = spent_units - upper_units
+                if new_units < 0 or new_units < other_committed_units:
+                    raise BudgetError(
+                        f"Ledger conservation violation releasing reservation for {run_id}/{case_id}:{experiment_group}: "
+                        f"new spent_usd ({units_to_usd(new_units):.8f}) would drop below other items' committed floor "
+                        f"({units_to_usd(other_committed_units):.8f})."
+                    )
+                new_spent = units_to_usd(new_units)
+                new_status = "pending"
+                eff_violation = False
+                eff_msg = safe_error_message or f"Reconciled as confirmed not started; released ${upper_usd:.8f} reservation."
+                eff_cost = None
+                payload.pop("_active_reservation", None)
+            else:
+                new_spent = units_to_usd(spent_units)
+                new_status = "cost_unreconciled"
+                eff_violation = protocol_violation
+                eff_msg = safe_error_message or "Reconciled as still unknown; retaining reserved upper bound."
+                if (item_row["error_message"] or "").startswith("settlement_failed"):
+                    eff_msg = "settlement_failed: " + eff_msg
+                eff_cost = None
+                if "_active_reservation" not in payload:
+                    payload["_active_reservation"] = {
+                        "reserved_usd": upper_usd,
+                        "attempt": item_attempts,
+                        "reserved_at": now,
+                    }
+
+            self._conn.execute(
+                "UPDATE experiment_runs SET spent_usd = ?, updated_at = ? WHERE run_id = ?",
+                (new_spent, now, run_id),
+            )
+            self._conn.execute(
+                """
+                UPDATE experiment_items
+                SET status = ?, attempts = ?, cost_usd = ?, success = NULL, protocol_violation = ?,
+                    error_message = ?, payload_json = ?, updated_at = ?
+                WHERE run_id = ? AND case_id = ? AND experiment_group = ?
+                """,
+                (
+                    new_status, item_attempts, eff_cost,
+                    -1 if eff_violation is None else int(eff_violation), eff_msg,
+                    json.dumps(payload, ensure_ascii=False),
+                    now,
+                    run_id,
+                    case_id,
+                    experiment_group,
+                ),
+            )
+            self._store_experiment_observation(
+                (run_id, case_id, experiment_group),
+                safe_task_id if safe_task_id is not None else item_row["task_id"],
+                safe_latency_ms if safe_latency_ms is not None else item_row["latency_ms"],
+                item_row["success"] if success is None and protocol_violation is not None else safe_success,
+                result_json if result_json is not None else item_row["result_json"], degradation_notes,
+            )
+            new_run_status = self._refresh_experiment_run_status_locked(run_id)
+            self._experiment_audit(
+                (run_id, case_id, experiment_group),
+                event_type="experiment_item_reconciled",
+                severity="warning" if new_status in ("cost_overrun", "cost_unreconciled") else "info",
+                detail=f"Reconciled {run_id}/{case_id}:{experiment_group} {cur_status} -> {new_status}",
+                payload={
+                    "run_id": run_id,
+                    "case_id": case_id,
+                    "experiment_group": experiment_group,
+                    "outcome": outcome,
+                    "previous_status": cur_status,
+                    "new_status": new_status,
+                    "run_status_after": new_run_status,
+                    "reservation_source": reservation_source,
+                    "reserved_usd": round(upper_usd, 8),
+                    "actual_cost_usd": eff_cost,
+                    "spent_usd_after": new_spent,
+                },
+            )
+            return {
+                "run_id": run_id,
+                "case_id": case_id,
+                "experiment_group": experiment_group,
+                "previous_status": cur_status,
+                "new_status": new_status,
+                "run_status": new_run_status,
+                "reservation_source": reservation_source,
+                "reserved_usd": round(upper_usd, 8),
+                "actual_cost_usd": eff_cost,
+                "spent_usd": new_spent,
+                "budget_usd": float(run_row["budget_usd"]) if run_row["budget_usd"] is not None else None,
+            }
+
+    def adjust_experiment_spent(
+        self,
+        run_id: str,
+        delta_usd: float,
+    ) -> float:
+        """Atomically adjust experiment run spent_usd by signed delta_usd in integer units."""
+        try:
+            delta_units = usd_to_units(delta_usd)
+        except ValueError as exc:
+            raise BudgetError(f"delta_usd must be a finite number (got {delta_usd!r})") from exc
+        now = utc_now_iso()
+        with self.transaction():
+            row = self._conn.execute(
+                "SELECT spent_usd FROM experiment_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if not row:
+                raise KeyError(f"Unknown experiment run_id: {run_id}")
+            spent_units = usd_to_units(float(row["spent_usd"] or 0.0))
+            new_units = spent_units + delta_units
+            if new_units < 0:
+                raise BudgetError(
+                    f"Ledger conservation violation adjusting {run_id}: "
+                    f"spent_usd ({units_to_usd(spent_units):.8f}) + delta ({units_to_usd(delta_units):.8f}) < 0."
+                )
+            new_spent = units_to_usd(new_units)
+            self._conn.execute(
+                "UPDATE experiment_runs SET spent_usd = ?, updated_at = ? WHERE run_id = ?",
+                (new_spent, now, run_id),
+            )
+            return new_spent
+
+    def finalize_experiment_run_snapshot(
+        self,
+        run_id: str,
+        summary_builder: Callable[[Dict[str, Any], List[Dict[str, Any]]], Dict[str, Any]],
+        *,
+        budget_violation: bool = False,
+        budget_exhausted: bool = False,
+    ) -> Dict[str, Any]:
+        """Atomically recompute and persist run status and summary under a single write lock.
+
+        Ensures concurrent reconciliations cannot be clobbered by stale pre-lock snapshots.
+        """
+        now = utc_now_iso()
+        with self.transaction():
+            run_dict = self.get_experiment_run(run_id)
+            if not run_dict:
+                raise KeyError(f"Unknown experiment run_id: {run_id}")
+            items = self.list_experiment_items(run_id)
+            summary = summary_builder(run_dict, items)
+            has_unreconciled = any(i["status"] in ("cost_unreconciled", "running") for i in items)
+            final_status = compute_experiment_run_status(
+                items,
+                budget_violation=budget_violation,
+                budget_exhausted=budget_exhausted,
+            )
+            self._conn.execute(
+                """
+                UPDATE experiment_runs
+                SET status = ?, summary_json = ?, updated_at = ?
+                WHERE run_id = ?
+                """,
+                (final_status, json.dumps(summary, ensure_ascii=False), now, run_id),
+            )
+            return {
+                "run_id": run_id,
+                "status": final_status,
+                "needs_reconciliation": has_unreconciled,
+                "spent_usd": float(run_dict.get("spent_usd") or 0.0),
+                "budget_usd": run_dict.get("budget_usd"),
+                "summary": summary,
+            }
+
+    def update_experiment_run(
+        self,
+        run_id: str,
+        status: Optional[str] = None,
+        spent_usd: Optional[float] = None,
+        summary: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if spent_usd is not None and not _is_non_negative_number(spent_usd):
+            raise BudgetError(f"spent_usd must be finite non-negative (got {spent_usd!r})")
+        now = utc_now_iso()
+        with self.transaction():
+            existing = self._conn.execute(
+                "SELECT * FROM experiment_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if not existing:
+                raise KeyError(f"Unknown experiment run_id: {run_id}")
+            new_status = status if status is not None else existing["status"]
+            new_spent = round(float(spent_usd), 8) if spent_usd is not None else existing["spent_usd"]
+            new_summary = (
+                json.dumps(summary, ensure_ascii=False)
+                if summary is not None
+                else existing["summary_json"]
+            )
+            self._conn.execute(
+                """
+                UPDATE experiment_runs
+                SET status = ?, spent_usd = ?, summary_json = ?, updated_at = ?
+                WHERE run_id = ?
+                """,
+                (new_status, new_spent, new_summary, now, run_id),
+            )
+
+    def upsert_experiment_item(
+        self,
+        run_id: str,
+        case_id: str,
+        experiment_group: str,
+        payload: Optional[Dict[str, Any]] = None,
+        status: str = "pending",
+    ) -> None:
+        assert_no_secret_in_value(payload, "experiment_item.payload")
+        now = utc_now_iso()
+        with self.transaction():
+            self._conn.execute(
+                """
+                INSERT INTO experiment_items (
+                    run_id, case_id, experiment_group, status, attempts,
+                    payload_json, updated_at
+                ) VALUES (?, ?, ?, ?, 0, ?, ?)
+                ON CONFLICT(run_id, case_id, experiment_group) DO UPDATE SET
+                    payload_json=excluded.payload_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    run_id,
+                    case_id,
+                    experiment_group,
+                    status,
+                    json.dumps(payload or {}, ensure_ascii=False),
+                    now,
+                ),
+            )
+
+    def update_experiment_item(
+        self,
+        run_id: str,
+        case_id: str,
+        experiment_group: str,
+        status: str,
+        attempts: int,
+        task_id: Optional[str] = None,
+        cost_usd: Optional[float] = None,
+        latency_ms: Optional[int] = None,
+        success: Optional[bool] = None,
+        protocol_violation: bool = False,
+        error_message: Optional[str] = None,
+        result: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        (safe_task_id, safe_latency_ms, safe_success, protocol_violation,
+         safe_error_message, result_json, degradation_notes) = _experiment_fields(
+            task_id, latency_ms, success, protocol_violation, error_message, result
+        )
+        now = utc_now_iso()
+        with self.transaction():
+            self._conn.execute(
+                """
+                UPDATE experiment_items
+                SET status = ?, attempts = ?, task_id = ?, cost_usd = ?,
+                    latency_ms = ?, success = ?, protocol_violation = ?,
+                    error_message = ?, result_json = ?, updated_at = ?
+                WHERE run_id = ? AND case_id = ? AND experiment_group = ?
+                """,
+                (
+                    status,
+                    attempts,
+                    safe_task_id,
+                    round(float(cost_usd), 8) if cost_usd is not None else None,
+                    safe_latency_ms,
+                    safe_success,
+                    -1 if protocol_violation is None else int(protocol_violation),
+                    safe_error_message,
+                    result_json,
+                    now,
+                    run_id,
+                    case_id,
+                    experiment_group,
+                ),
+            )
+
+    def list_experiment_items(
+        self, run_id: str, status: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if status:
+            rows = self._conn.execute(
+                "SELECT * FROM experiment_items WHERE run_id = ? AND status = ? ORDER BY id ASC",
+                (run_id, status),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM experiment_items WHERE run_id = ? ORDER BY id ASC",
+                (run_id,),
+            ).fetchall()
+        items = []
+        for row in rows:
+            data = dict(row)
+            data["payload"] = json.loads(data.pop("payload_json"))
+            raw_res = data.pop("result_json")
+            data["result"] = json.loads(raw_res) if raw_res else None
+            items.append(data)
+        return items
+
+
+def compute_experiment_run_status(
+    items: Sequence[Dict[str, Any]],
+    *,
+    budget_violation: bool = False,
+    budget_exhausted: bool = False,
+) -> str:
+    """Single source of truth for deriving experiment_runs.status from item rows."""
+    if budget_violation or any(i.get("status") == "cost_overrun" for i in items):
+        return "budget_violation"
+    if budget_exhausted or any(i.get("status") == "budget_blocked" for i in items):
+        return "budget_exhausted"
+    if items and all(i.get("status") == "completed" for i in items):
+        return "completed"
+    if any(i.get("status") in ("cost_unreconciled", "running") for i in items):
+        return "needs_reconciliation"
+    if any(i.get("status") == "cost_unknown" for i in items):
+        return "blocked_cost_unknown"
+    if any(i.get("status") == "failed" for i in items):
+        return "partial_failed"
+    return "paused"
+
+
+def _opt_bool(value: Optional[bool]) -> Optional[int]:
+    if value is None:
+        return None
+    return 1 if value else 0

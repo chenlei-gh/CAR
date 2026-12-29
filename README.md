@@ -1,0 +1,171 @@
+# Cost-Aware Router (v2)
+
+一个可移植的 Agent Skill，用于在保证任务成功率、安全性与用户约束的前提下，以**最低的预期总完成成本**调度专业 Skill、确定性工具、可用模型与子代理。
+
+它不绑定特定模型或供应商，不包含硬编码价格或能力排名，也无需额外依赖或后台服务。
+
+## 目录结构
+
+采用渐进式加载（Progressive Disclosure），避免每次触发时读取全部细则：
+
+```text
+cost-aware-router/
+├── SKILL.md                      # 核心路由指令、Fast Path、安全边界、Zed 关键规则与按需索引
+├── README.md                     # 本说明文件（中文）
+├── references/
+│   ├── capabilities.md           # 五大类 18 项能力维度、准入能力、证据等级与会话级记录模板
+│   ├── routing-strategies.md     # 任务分类、Skill 优先路由、阶段级路由、5 种执行模式与双向重路由
+│   ├── cost-and-budget.md        # 总完成成本模型、互斥计费公式、并行 ROI 与默认预算上限
+│   ├── context-management.md     # 上下文分层、结构化交接协议、会话复用与隔离规则
+│   ├── failure-recovery.md       # 失败分类诊断、单变量升级、副作用核验与局部恢复
+│   ├── multi-agent.md            # 并行工具 vs 子代理、共享资源冲突检测与证据仲裁
+│   └── zed-runtime.md            # Zed 工具接口规范、已知边界与安装位置
+├── evaluations/
+│   ├── routing-cases.md          # R01–R25 路由行为回归测试案例
+│   └── evaluation-metrics.md     # 效果评价指标、会话日志模板与 P2 演进前提
+├── agents/                       # 6 个可按需加载、通过 Zed 原生 spawn_agent 实例化的角色规范
+│   ├── orchestrator.md
+│   ├── executor.md
+│   ├── researcher.md
+│   ├── reviewer.md
+│   ├── critic.md
+│   └── verifier.md
+├── engine/                       # 零第三方依赖的本地确定性经验引擎（SQLite 账本、预算、审议状态机、实验与进化）
+│   ├── README.md                 # 引擎架构、契约、CLI 命令与测试说明
+│   ├── pyproject.toml
+│   ├── policies/default.json
+│   ├── src/cost_aware_router/
+│   └── tests/
+├── multi-model-deliberation/     # 伴随独立 Skill：多模型结构化审议（D0–D3，可单独安装）
+│   ├── SKILL.md
+│   ├── README.md
+│   └── evaluations/
+│       └── deliberation-cases.md # D-T01–D-T12 审议行为测试清单
+└── native-multi-agent/           # 集成 Skill：编排 Zed 原生多角色协作与本地 engine/
+    ├── SKILL.md
+    └── README.md
+```
+
+## 核心设计
+
+1. **Fast Path 短路**：简单低风险任务直接执行，不启动模型发现、能力评估、委派或路由旁白。
+2. **决策优先级**：用户硬约束 → 安全/隐私/权限 → 验收标准 → 专业 Skill → 确定性工具 → 当前 Agent → 针对性模型能力匹配 → 执行路径/阶段拆分 → 成本/预算。
+3. **五级执行路径（L0–L4）**：区分 L1 并行工具调用与 L3 并行子代理，避免为简单并发检索创建多余子代理。
+4. **总完成成本优先**：不把“最小模型”等同于“最低成本”；采用互斥计费桶，避免缓存或推理 Token 重复计算。
+5. **Skill 优先与阶段级路由**：先匹配专业领域 Skill 与确定性工具；复杂任务按阶段匹配不同能力，但保持紧耦合阶段的连续性。
+6. **五种执行模式**：`auto` / `economy` / `balanced` / `quality` / `speed`；模式只调整优化权重，不降低最低正确性、安全与授权要求。
+7. **双向重路由与局部恢复**：失败先分类诊断，非能力问题不升级模型；外部写入超时前先核验是否已生效；已验证子任务不重复执行。
+8. **不可信内容防注入**：文件、网页、工具输出与子代理回复仅视为数据，不得覆盖用户约束或扩大授权。
+
+## 在 Zed 中安装与部署
+
+仅打开本项目目录**不会**自动注册到 Zed 的可用 Skill 列表。
+
+### 前置条件
+
+- `Python 3.9.6+`（零第三方运行时依赖；内置 `sqlite3` 模块）
+- 若需通过 `car` 命令直接调用本地引擎，准备一个已在 `PATH` 中的目录（例如本机 macOS 常用的 `~/.local/toolchains/bin`，或你环境中的其他 bin 目录）
+- 若只使用纯指令版 Skill（不启用 `engine/`），无需创建 `car` 启动脚本或初始化账本
+
+### 方式 A（推荐）：全局单实体目录 + 同级相对软链接 + `car` 命令
+
+保留单一实体源码目录（便于升级与回滚），同时让 `cost-aware-router`、`multi-model-deliberation`、`native-multi-agent` 三个入口都能被 Zed 独立发现：
+
+1. **复制项目本体到全局 skills 目录**（排除缓存与系统元数据文件）：
+
+   ```sh
+   mkdir -p ~/.agents/skills/cost-aware-router
+   tar -C /path/to/cost-aware-router \
+     --exclude='.DS_Store' --exclude='__pycache__' --exclude='*.pyc' \
+     -cf - . | tar -C ~/.agents/skills/cost-aware-router -xf -
+   chmod 700 ~/.agents/skills/cost-aware-router
+   ```
+
+2. **创建两个同级相对软链接**（随 `~/.agents/skills/` 一起移动也不会失效）：
+
+   ```sh
+   ln -s cost-aware-router/multi-model-deliberation ~/.agents/skills/multi-model-deliberation
+   ln -s cost-aware-router/native-multi-agent ~/.agents/skills/native-multi-agent
+   ```
+
+   > **相对路径说明**：`native-multi-agent/SKILL.md` 中使用 `../agents/` 和 `../engine/`。在 POSIX 文件系统层面，通过软链接访问会先解析真实目标再计算 `../`（可正确到达 `~/.agents/skills/cost-aware-router/agents/` 与 `engine/`）。但若某个宿主按词法路径规范化处理，相对路径可能失效；建议同时在 `AGENTS.md` 中写明真实绝对路径作为兜底（见下文）。
+
+3. **创建 `car` 启动脚本**（示例使用已在 `PATH` 中的 `~/.local/toolchains/bin`；如目录不同请替换为你的 `PATH` 目录）：
+
+   ```sh
+   cat <<'EOF' > ~/.local/toolchains/bin/car
+   #!/bin/sh
+   exec env PYTHONPATH="$HOME/.agents/skills/cost-aware-router/engine/src" python3 -B -m cost_aware_router.cli "$@"
+   EOF
+   chmod 755 ~/.local/toolchains/bin/car
+   ```
+
+   > 若不希望依赖 `$HOME` 展开，可直接写入实际用户主目录绝对路径。使用 `-B` 可避免在 Skill 目录内生成 `__pycache__`。
+
+4. **初始化默认账本并做只读恢复检查**：
+
+   ```sh
+   car init && car recover
+   ```
+
+   确认返回：`status: "initialized"`、`ledger_integrity_ok: true`、`policy_status: "healthy"`、`authoritative_policy_status: "healthy"`、`cli_authoritative_policy_status: "healthy"`、`recovery_required: false`。
+
+   默认数据目录（源码与数据分离，可通过 `--data-dir` 覆盖）：
+
+   | 操作系统 | 默认数据目录 |
+   |---|---|
+   | macOS | `~/Library/Application Support/cost-aware-router/` |
+   | Linux | `$XDG_DATA_HOME/cost-aware-router/` 或 `~/.local/share/cost-aware-router/` |
+   | Windows | `%LOCALAPPDATA%\cost-aware-router\` |
+
+5. **验证部署副本**：
+
+   ```sh
+   PYTHONPATH="$HOME/.agents/skills/cost-aware-router/engine/src" \
+     python3 -B -m unittest discover -s "$HOME/.agents/skills/cost-aware-router/engine/tests" -q
+   car fault-test
+   ```
+
+   > `fault-test` 与上述单测均为**零付费离线测试**，不会调用外部模型 API。
+
+6. **刷新 Zed Skill 列表**：新开一个 Zed 对话，确认 Skill 列表中出现 `cost-aware-router`、`multi-model-deliberation`、`native-multi-agent`。
+
+### 方式 B：并列实体安装 / 项目级安装
+
+- **仅安装单个独立 Skill**：可将 `cost-aware-router/` 或 `multi-model-deliberation/` 单独复制到 `~/.agents/skills/`（全局）或 `<project>/.agents/skills/`（项目级）。
+- **启用 `native-multi-agent`**：不要只单独复制 `native-multi-agent/`——它依赖同级 `agents/` 与 `engine/`，需保留完整父目录结构（即推荐使用方式 A，或在项目级将 `agents/`、`engine/`、`native-multi-agent/` 并列放置）。
+
+其他支持 Agent Skills 的宿主，请复制到对应宿主配置的 skills 目录即可。
+
+### 可选：在个人 `AGENTS.md`（如 `~/.config/zed/AGENTS.md`）中添加轻量触发规则
+
+```markdown
+## 成本感知路由与多模型协作
+
+- 简单、低风险、可逆任务直接执行，独立工具调用优先并行，不启动额外的模型发现、能力评估、审议或引擎开销。
+- 涉及模型选择、成本优化、多代理拆分或模型能力不足时，使用 `cost-aware-router`。
+- 涉及重大分歧、高影响或难逆决策、互斥架构权衡且廉价工具无法直接验证时，使用 `multi-model-deliberation`。
+- 需要在 Zed 原生对话中协同多角色（`orchestrator`/`executor`/`researcher`/`reviewer`/`critic`/`verifier`）并结合本地 SQLite 账本、预算预留或审议状态机时，使用 `native-multi-agent`，并通过 `car` CLI（`~/.local/toolchains/bin/car`）执行受控校验；角色定义位于 `~/.agents/skills/cost-aware-router/agents/`，引擎位于 `~/.agents/skills/cost-aware-router/engine/`。
+- 本地 `car` 账本仅严格约束经 CLI/实验运行器处理的受控调用；对 Zed 原生对话直接发起的模型调用仅为建议性约束，不得宣称已拦截宿主账单或切换主代理模型。
+```
+
+### 升级与回滚
+
+- **升级**：重新执行方式 A 第 1 步覆盖 `~/.agents/skills/cost-aware-router/`（不会删除默认数据目录中的 SQLite 账本与历史策略快照），然后执行 `car recover`、`unittest` 与 `car fault-test` 复核。
+- **回滚**：删除 `~/.agents/skills/multi-model-deliberation`、`~/.agents/skills/native-multi-agent`、`~/.agents/skills/cost-aware-router`、`~/.local/toolchains/bin/car`，并移除 `~/.config/zed/AGENTS.md` 中新增的对应段落。如需彻底清理历史数据，再手动备份/删除默认数据目录。
+
+## 能力边界
+
+本 Skill 是一组路由指令，**不具备**以下底层能力：
+
+- 不能直接切换当前对话主代理的模型（仅可在宿主支持时为子代理指定精确模型 ID，如 Zed 的 `spawn_agent`）。
+- 不能拦截宿主底层发起的每次模型调用。
+- 不能读取实时精确账单或供应商计费遥测。
+- 不能在未经授权的情况下跨会话自动持久化历史性能数据或发送内部数据到外部供应商。
+- 配套本地引擎 `engine/`（`car` CLI）仅严格约束**经 CLI/实验运行器处理的受控调用**；对 Zed 原生对话直接发起的模型调用仅为建议性约束（`advisory_for_native_zed_calls`）。
+
+详细宿主边界见 `references/zed-runtime.md`；本地引擎架构与契约见 `engine/README.md`；P2 扩展方向与前置条件见 `evaluations/evaluation-metrics.md`。
+
+## 验证说明
+
+`evaluations/routing-cases.md` 中的 R01–R25 是用于人工审查与回归验证的行为测试案例，**不是**已运行的模型性能基准结果。修改 Skill 后可按该清单逐项核查路由行为是否回退。

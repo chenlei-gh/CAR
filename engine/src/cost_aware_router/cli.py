@@ -1,0 +1,1140 @@
+"""Command-line interface (`car`) for the local Cost-Aware Router engine.
+
+All commands emit structured JSON to stdout so Zed's native Agent can parse
+results reliably without fragile text scraping.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .budget import BudgetError, evaluate_call_budget
+from .capabilities import build_capability_profiles
+from .deliberation import (
+    ProtocolError,
+    anonymize_proposals,
+    arbitrate_evidence,
+    classify_disagreement,
+    decide_deliberation_level,
+    evaluate_action_convergence,
+    lock_initial_proposals,
+    validate_phase1_response,
+    validate_phase3_response,
+    verify_initial_proposals_lock,
+    workflow_finalize,
+    workflow_next,
+    workflow_resolve,
+    workflow_resume,
+    workflow_start,
+    workflow_submit,
+    workflow_verify,
+)
+from .evaluation import (
+    compare_experiment_groups,
+    compute_metrics,
+    summarize_attributions,
+)
+from .evolution import (
+    activate_policy,
+    diagnose_ledger,
+    gate_policy_from_ledger,
+    gate_policy_promotion,
+    propose_policy_candidate,
+    rollback_policy,
+)
+from .experiments import (
+    ExperimentRunner,
+    OfflineResultMissing,
+    run_fault_injection_suite,
+    run_offline_replay,
+)
+from .ledger import DEFAULT_DATA_DIR, Ledger
+from .models import EvidenceItem, TaskSpec
+from .policy import (
+    PolicyError,
+    load_active_or_fallback,
+    load_default_policy,
+    load_policy_file,
+    save_policy_file,
+    validate_policy,
+)
+from .recovery import classify_failure_action, inspect_recovery_state, make_idempotency_key
+from .routing import compare_shadow_policies, route_task
+
+
+def _paths(data_dir: Path) -> Dict[str, Path]:
+    return {
+        "root": data_dir,
+        "db": data_dir / "ledger.sqlite3",
+        "active_policy": data_dir / "policies" / "active.json",
+        "snapshots": data_dir / "snapshots",
+        "candidates": data_dir / "candidates",
+        "reports": data_dir / "reports",
+    }
+
+
+def _load_json_arg(raw_or_path: str) -> Any:
+    if raw_or_path == "-":
+        return json.load(sys.stdin)
+    stripped = raw_or_path.lstrip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        return json.loads(raw_or_path)
+    p = Path(raw_or_path)
+    try:
+        is_file = p.exists() and p.is_file()
+    except OSError:
+        is_file = False
+    if is_file:
+        with p.open("r", encoding="utf-8") as fh:
+            return json.load(fh)
+    return json.loads(raw_or_path)
+
+
+def _emit(payload: Any, exit_code: int = 0) -> int:
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return exit_code
+
+
+def _parse_bool(value: Any, field_name: str, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("true", "1", "yes"):
+            return True
+        if norm in ("false", "0", "no"):
+            return False
+    raise ValueError(f"Invalid boolean for '{field_name}': {value!r}")
+
+
+def _parse_optional_bool(value: Any, field_name: str) -> Optional[bool]:
+    if value is None:
+        return None
+    return _parse_bool(value, field_name)
+
+
+def _resolve_policy_ref(
+    ref: str,
+    ledger: Ledger,
+    active_policy: Dict[str, Any],
+) -> Dict[str, Any]:
+    if ref == "active":
+        return active_policy
+    entry = ledger.get_policy_version(ref)
+    if entry is not None:
+        return entry["policy"]
+    p = Path(ref)
+    try:
+        exists = p.exists() and p.is_file()
+    except OSError:
+        exists = False
+    if exists:
+        return load_policy_file(p)
+    raise PolicyError(f"Unknown policy version or file path: {ref}")
+
+
+def _task_from_dict(data: Dict[str, Any]) -> TaskSpec:
+    task_id = data.get("task_id") or f"task_{uuid.uuid4().hex[:10]}"
+    return TaskSpec(
+        task_id=task_id,
+        task_class=data.get("task_class", "standard_bugfix"),
+        summary=data.get("summary", ""),
+        risk_level=data.get("risk_level", "low"),
+        reversible=_parse_bool(data.get("reversible"), "reversible", default=True),
+        mode=data.get("mode", "auto"),
+        material_uncertainty=_parse_bool(data.get("material_uncertainty"), "material_uncertainty", default=False),
+        deterministic_check_sufficient=_parse_bool(
+            data.get("deterministic_check_sufficient"), "deterministic_check_sufficient", default=False
+        ),
+        existing_disagreement=_parse_bool(data.get("existing_disagreement"), "existing_disagreement", default=False),
+        user_requested_deliberation=_parse_bool(
+            data.get("user_requested_deliberation"), "user_requested_deliberation", default=False
+        ),
+        independent_subtasks=int(data.get("independent_subtasks", 1)),
+        non_overlapping_writes=_parse_bool(
+            data.get("non_overlapping_writes"), "non_overlapping_writes", default=True
+        ),
+        side_effect_level=data.get("side_effect_level", "read_only"),
+        budget_mode=data.get("budget_mode", "controlled"),
+        task_budget_usd=data.get("task_budget_usd"),
+        max_calls=data.get("max_calls"),
+        max_input_tokens_per_call=data.get("max_input_tokens_per_call"),
+        max_output_tokens_per_call=data.get("max_output_tokens_per_call"),
+        max_reasoning_tokens_per_call=data.get("max_reasoning_tokens_per_call"),
+        requires_external_research=_parse_bool(
+            data.get("requires_external_research"), "requires_external_research", default=False
+        ),
+        metadata=data.get("metadata") or {},
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="car",
+        description="Local experience, budget, protocol, routing, and evolution engine for Zed.",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default=str(DEFAULT_DATA_DIR),
+        help="User data directory for SQLite ledger, policies, and snapshots.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("init", help="Initialize ledger, baseline policy, and data directories.")
+
+    p_route = sub.add_parser("route", help="Compute a routing and role plan for a task JSON.")
+    p_route.add_argument("--input", required=True, help="Task JSON string, file path, or '-' for stdin.")
+    p_route.add_argument("--models", default="", help="Comma-separated exact native model IDs.")
+    p_route.add_argument("--record", action="store_true", help="Persist task & routing metadata to ledger.")
+
+    p_pd = sub.add_parser("plan-deliberation", help="Decide D0-D3 deliberation plan for a task JSON.")
+    p_pd.add_argument("--input", required=True, help="Task JSON string, file path, or '-'.")
+
+    p_vd = sub.add_parser(
+        "validate-deliberation",
+        help="Validate responses, deduplicate evidence, anonymize/lock proposals, or classify disagreement.",
+    )
+    p_vd.add_argument(
+        "--mode",
+        required=True,
+        choices=(
+            "phase1",
+            "phase3",
+            "arbitrate",
+            "action-convergence",
+            "anonymize",
+            "lock-proposals",
+            "verify-lock",
+            "classify-disagreement",
+        ),
+    )
+    p_vd.add_argument("--input", required=True, help="JSON payload string, file path, or '-'.")
+    p_vd.add_argument("--known-origins", default="", help="Comma-separated known origin_id values (for phase3).")
+
+    p_budget = sub.add_parser("budget", help="Budget status, pre-flight check, reserve, resolve, or reconcile.")
+    p_budget_sub = p_budget.add_subparsers(dest="budget_cmd", required=True)
+    p_bs = p_budget_sub.add_parser("status")
+    p_bs.add_argument("--task-id", required=True)
+    p_bc = p_budget_sub.add_parser("check")
+    p_bc.add_argument("--task-id", required=True)
+    p_bc.add_argument("--model", required=True)
+    p_bc.add_argument("--max-input-tokens", type=int, default=None)
+    p_bc.add_argument("--max-output-tokens", type=int, default=None)
+    p_bc.add_argument("--reasoning-tokens", type=int, default=None)
+    p_br = p_budget_sub.add_parser("reserve")
+    p_br.add_argument("--reservation-id", default=None)
+    p_br.add_argument("--task-id", required=True)
+    p_br.add_argument("--model", required=True)
+    p_br.add_argument("--reserved-usd", type=float, required=True)
+    p_br.add_argument("--call-id", default=None)
+    p_br.add_argument("--max-input-tokens", type=int, default=None)
+    p_br.add_argument("--max-output-tokens", type=int, default=None)
+    p_br.add_argument("--reasoning-tokens", type=int, default=None)
+    p_br.add_argument(
+        "--bind-pricing",
+        action="store_true",
+        help="Enforce worst-case pricing check against reserved_usd using active policy pricing.",
+    )
+    p_bres = p_budget_sub.add_parser("resolve")
+    p_bres.add_argument("--reservation-id", required=True)
+    p_bres.add_argument("--status", required=True)
+    p_bres.add_argument("--settled-usd", type=float, default=None)
+    p_brec = p_budget_sub.add_parser("reconcile")
+    p_brec.add_argument("--call-id", required=True)
+    p_brec.add_argument("--cost-usd", type=float, default=None)
+    p_brec.add_argument("--status", default=None)
+    p_brec.add_argument("--cost-is-estimated", action=argparse.BooleanOptionalAction, default=None)
+    p_brec.add_argument("--input-tokens", type=int, default=None)
+    p_brec.add_argument("--output-tokens", type=int, default=None)
+    p_brec.add_argument("--reasoning-tokens", type=int, default=None)
+    p_brec.add_argument("--cached-tokens", type=int, default=None)
+    p_brec.add_argument("--reservation-id", default=None)
+    p_brec.add_argument("--reservation-status", default=None)
+    p_brec.add_argument("--notes", default=None)
+
+    p_rec = sub.add_parser("record", help="Record call, outcome, or stage-level attribution.")
+    p_rec_sub = p_rec.add_subparsers(dest="record_cmd", required=True)
+    p_rc = p_rec_sub.add_parser("call")
+    p_rc.add_argument("--input", required=True, help="Call JSON string, file path, or '-'.")
+    p_ro = p_rec_sub.add_parser("outcome")
+    p_ro.add_argument("--input", required=True, help="Outcome JSON string, file path, or '-'.")
+    p_ra = p_rec_sub.add_parser("attribution")
+    p_ra.add_argument("--input", required=True, help="Attribution JSON string, file path, or '-'.")
+
+    p_hist = sub.add_parser("history", help="List recent tasks with outcomes.")
+    p_hist.add_argument("--task-class", default=None)
+    p_hist.add_argument("--limit", type=int, default=20)
+
+    sub.add_parser("capabilities", help="Show calibrated per-model capability profiles.")
+
+    p_eval = sub.add_parser("evaluate", help="Compute metrics, experiment comparison, or attribution summary.")
+    p_eval.add_argument("--mode", choices=("metrics", "experiments", "attributions"), default="metrics")
+    p_eval.add_argument("--task-class", default=None)
+    p_eval.add_argument("--group", default=None)
+
+    sub.add_parser("diagnose", help="Run offline failure-mode diagnosis on the ledger.")
+
+    p_sh = sub.add_parser("shadow", help="Compare active policy against a candidate policy in shadow mode.")
+    p_sh.add_argument("--input", required=True, help="Task JSON string, file path, or '-'.")
+    p_sh.add_argument("--candidate-version", required=True)
+    p_sh.add_argument("--models", default="")
+    p_sh.add_argument("--record", action="store_true")
+
+    p_pol = sub.add_parser("policy", help="Inspect, propose, gate, activate, or roll back policy versions.")
+    p_pol_sub = p_pol.add_subparsers(dest="policy_cmd", required=True)
+    p_pol_sub.add_parser("show")
+    p_pol_sub.add_parser("list")
+    p_pp = p_pol_sub.add_parser("propose")
+    p_pp.add_argument("--version", required=True)
+    p_pp.add_argument("--description", required=True)
+    p_pp.add_argument("--updates", required=True, help="JSON dict of tunable field updates.")
+    p_pp.add_argument("--system-mode", choices=("observe", "assist", "adaptive"), default=None)
+    p_pa = p_pol_sub.add_parser("activate")
+    p_pa.add_argument("--version", required=True)
+    p_pa.add_argument("--cooldown-hours", type=float, default=None)
+    p_pa.add_argument("--force-cooldown-override", action="store_true")
+    p_prb = p_pol_sub.add_parser("rollback")
+    p_prb.add_argument("--to-version", required=True)
+    p_prb.add_argument("--reason", required=True)
+    p_pg = p_pol_sub.add_parser("gate")
+    p_pg.add_argument("--candidate-version", required=True)
+    p_pg.add_argument("--baseline-heldout", default=None)
+    p_pg.add_argument("--candidate-heldout", default=None)
+    p_pg.add_argument("--baseline-group", default=None)
+    p_pg.add_argument("--candidate-group", default=None)
+    p_pg.add_argument("--min-samples", type=int, default=10)
+    p_pg.add_argument(
+        "--no-enforce-version-binding",
+        action="store_true",
+        help="Disable strict policy_version matching when gating by ledger experiment groups.",
+    )
+
+    p_replay = sub.add_parser(
+        "replay",
+        help="Offline historical replay comparing baseline and candidate policies (zero paid calls).",
+    )
+    p_replay.add_argument(
+        "--baseline",
+        default="active",
+        help="Baseline policy version, policy JSON path, or 'active' (default: active).",
+    )
+    p_replay.add_argument(
+        "--candidate",
+        required=True,
+        help="Candidate policy version or policy JSON path.",
+    )
+    p_replay.add_argument("--models", default="", help="Optional comma-separated model IDs override.")
+    p_replay.add_argument("--limit", type=int, default=200)
+    p_replay.add_argument(
+        "--mode",
+        choices=("historical_replay", "current_policy_replay"),
+        default="historical_replay",
+        help="Replay using recorded decision snapshots (historical_replay) or current profiles (current_policy_replay).",
+    )
+
+    sub.add_parser(
+        "fault-test",
+        help="Run deterministic local fault-injection suite in an isolated temporary directory.",
+    )
+
+    p_exp = sub.add_parser(
+        "experiment",
+        help="Manage SQLite-persisted resumable controlled experiment runs (groups A-F).",
+    )
+    p_exp_sub = p_exp.add_subparsers(dest="experiment_cmd", required=True)
+    p_exp_create = p_exp_sub.add_parser("create")
+    p_exp_create.add_argument("--run-id", default=None)
+    p_exp_create.add_argument("--name", required=True)
+    p_exp_create.add_argument("--cases", required=True, help="JSON list of cases, file path, or '-'.")
+    p_exp_create.add_argument("--groups", default="A,B,C,D", help="Comma-separated experiment groups (A-F).")
+    p_exp_create.add_argument("--budget-usd", type=float, default=None)
+    p_exp_create.add_argument("--config", default=None, help="Optional JSON dict of experiment config.")
+    p_exp_list = p_exp_sub.add_parser("list")
+    p_exp_list.add_argument("--limit", type=int, default=50)
+    p_exp_status = p_exp_sub.add_parser("status")
+    p_exp_status.add_argument("--run-id", required=True)
+    p_exp_status.add_argument("--item-status", default=None)
+    p_exp_sum = p_exp_sub.add_parser("summary")
+    p_exp_sum.add_argument("--run-id", required=True)
+    p_exp_res = p_exp_sub.add_parser(
+        "resume",
+        help="Resume an experiment run using an offline JSON result bundle (no network or code execution).",
+    )
+    p_exp_res.add_argument("--run-id", required=True)
+    p_exp_res.add_argument(
+        "--results",
+        required=True,
+        help="JSON list of result dicts (with case_id, experiment_group) or dict keyed by 'case_id:group', file path, or '-'.",
+    )
+    p_exp_res.add_argument("--max-retries", type=int, default=1)
+    p_exp_rec = p_exp_sub.add_parser(
+        "reconcile",
+        help="Reconcile a 'running' or 'cost_unreconciled' experiment item atomically.",
+    )
+    p_exp_rec.add_argument("--run-id", required=True)
+    p_exp_rec.add_argument("--case-id", required=True)
+    p_exp_rec.add_argument("--group", required=True)
+    p_exp_rec.add_argument(
+        "--outcome",
+        required=True,
+        choices=("completed", "not_started", "still_unknown"),
+    )
+    p_exp_rec.add_argument("--actual-cost-usd", type=float, default=None)
+    p_exp_rec.add_argument("--reserved-usd", type=float, default=None)
+    p_exp_rec.add_argument("--success", default=None, help="Optional boolean: true/false/1/0/yes/no.")
+    p_exp_rec.add_argument("--latency-ms", type=int, default=None)
+    p_exp_rec.add_argument("--protocol-violation", action="store_true")
+    p_exp_rec.add_argument("--error-message", default=None)
+    p_exp_rec.add_argument("--result", default=None, help="Optional JSON object, file path, or '-'.")
+    p_exp_rec.add_argument("--task-id", default=None)
+
+    p_wf = sub.add_parser(
+        "workflow",
+        help="Persist and step through deliberation protocol state machine via SQLite checkpoints.",
+    )
+    p_wf_sub = p_wf.add_subparsers(dest="workflow_cmd", required=True)
+    p_wf_start = p_wf_sub.add_parser("start")
+    p_wf_start.add_argument("--input", required=True, help="Task JSON string, file path, or '-'.")
+    p_wf_next = p_wf_sub.add_parser("next")
+    p_wf_next.add_argument("--task-id", required=True)
+    p_wf_submit = p_wf_sub.add_parser("submit")
+    p_wf_submit.add_argument("--task-id", required=True)
+    p_wf_submit.add_argument(
+        "--stage",
+        required=True,
+        help="Stage name: d0_skip, phase1, phase2, tool_verify, phase3, phase4, failed.",
+    )
+    p_wf_submit.add_argument("--input", default="{}", help="Stage payload JSON string, file path, or '-'.")
+    p_wf_submit.add_argument("--reason", default=None)
+    p_wf_submit.add_argument("--has-new-evidence", action="store_true")
+    p_wf_ver = p_wf_sub.add_parser("verify")
+    p_wf_ver.add_argument("--task-id", required=True)
+    p_wf_ver.add_argument("--status", required=True, choices=("pass", "partial", "fail", "unverified"))
+    p_wf_ver.add_argument("--verification-type", default="manual")
+    p_wf_ver.add_argument("--summary", default="")
+    p_wf_ver.add_argument("--evidence-ref", default=None)
+    p_wf_resolve = p_wf_sub.add_parser(
+        "resolve",
+        help="Explicitly resolve an open disagreement on a non-terminal workflow (invalidates prior verification).",
+    )
+    p_wf_resolve.add_argument("--task-id", required=True)
+    p_wf_resolve.add_argument("--disagreement-id", required=True)
+    p_wf_resolve.add_argument("--resolution", required=True)
+    p_wf_resolve.add_argument(
+        "--evidence-ref",
+        dest="evidence_refs",
+        action="append",
+        required=True,
+        help="Repeatable non-empty evidence reference string.",
+    )
+    p_wf_resolve.add_argument("--resolved-by", default="operator")
+    p_wf_resolve.add_argument(
+        "--user-confirmation-ref",
+        default=None,
+        help="Required when resolving a goal_or_risk_preference disagreement.",
+    )
+    p_wf_fin = p_wf_sub.add_parser("finalize")
+    p_wf_fin.add_argument("--task-id", required=True)
+    p_wf_fin.add_argument("--summary", default="")
+    p_wf_fin.add_argument("--dissent", default="", help="Optional comma-separated preserved dissent notes.")
+    p_wf_fin.add_argument("--allow-unverified", action="store_true")
+    p_wf_res = p_wf_sub.add_parser("resume")
+    p_wf_res.add_argument("--task-id", required=True)
+
+    p_recov = sub.add_parser("recover", help="Audit ledger integrity, unfinished tasks, and error actions.")
+    p_recov.add_argument("--error-kind", default=None)
+    p_recov.add_argument("--budget-mode", default="controlled")
+
+    p_aud = sub.add_parser("export-audit", help="Export recent audit events.")
+    p_aud.add_argument("--limit", type=int, default=50)
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    paths = _paths(Path(args.data_dir))
+
+    try:
+        if args.command == "fault-test":
+            report = run_fault_injection_suite()
+            return _emit(report, 0 if report.get("all_passed") else 2)
+
+        if args.command == "init":
+            for key in ("root", "snapshots", "candidates", "reports"):
+                paths[key].mkdir(parents=True, exist_ok=True)
+            paths["active_policy"].parent.mkdir(parents=True, exist_ok=True)
+            policy = load_default_policy()
+            if not paths["active_policy"].exists():
+                save_policy_file(policy, paths["active_policy"])
+                save_policy_file(policy, paths["snapshots"] / f"policy_{policy['version']}.json")
+            with Ledger(paths["db"]) as ledger:
+                if ledger.get_policy_version(policy["version"]) is None:
+                    ledger.save_policy_version(
+                        version=policy["version"],
+                        parent_version=None,
+                        status="active",
+                        policy=policy,
+                        description=policy.get("description", ""),
+                    )
+                ok, integrity = ledger.health_check()
+            return _emit({
+                "status": "initialized",
+                "data_dir": str(paths["root"]),
+                "db_path": str(paths["db"]),
+                "active_policy_path": str(paths["active_policy"]),
+                "ledger_integrity_ok": ok,
+                "ledger_integrity_detail": integrity,
+            })
+
+        authoritative_version: Optional[str] = None
+        authoritative_policy: Optional[Dict[str, Any]] = None
+        authoritative_error: Optional[str] = None
+        if args.command != "recover" and paths["db"].exists():
+            try:
+                with Ledger(paths["db"]) as auth_ledger:
+                    auth = auth_ledger.get_authoritative_policy()
+                if auth is not None:
+                    authoritative_version = auth.get("version")
+                    authoritative_policy = auth.get("policy")
+                    authoritative_error = auth.get("error")
+                    if not authoritative_error and authoritative_policy is not None:
+                        # Mirror inspect_recovery_state: a structurally invalid authoritative
+                        # policy is corruption, not merely "present".
+                        val_errors = validate_policy(authoritative_policy)
+                        if val_errors:
+                            authoritative_error = (
+                                "Authoritative SQLite policy failed validation: "
+                                + "; ".join(val_errors)
+                            )
+            except Exception as exc:
+                authoritative_error = f"Failed to read authoritative policy from SQLite ledger: {exc}"
+
+        recovery_commands = {"recover", "export-audit", "init", "fault-test"}
+        if authoritative_error:
+            if args.command not in recovery_commands:
+                return _emit({"error": "PolicyError", "detail": authoritative_error}, 2)
+
+        if args.command == "recover":
+            if not paths["db"].exists():
+                out = {
+                    "ledger_exists": False,
+                    "ledger_missing": True,
+                    "ledger_integrity_ok": False,
+                    "ledger_integrity_detail": (
+                        "Ledger database does not exist; recover did not create or initialize it."
+                    ),
+                    "authoritative_policy_status": "not_checked",
+                    "recovery_required": True,
+                    "recommendations": [
+                        "Ledger database is missing; run init for a new data directory or "
+                        "restore the ledger from backup before continuing."
+                    ],
+                }
+                out["cli_authoritative_policy_status"] = out["authoritative_policy_status"]
+                if args.error_kind:
+                    out["failure_action"] = classify_failure_action(args.error_kind, args.budget_mode)
+                return _emit(out)
+            # Diagnosis must not depend on the component being diagnosed: never load/validate the
+            # effective policy here, so a corrupted authoritative record still yields a full report.
+            # Open read-only so diagnosis cannot create or initialize a database.
+            try:
+                with Ledger(paths["db"], read_only=True) as rec_ledger:
+                    out = inspect_recovery_state(rec_ledger, paths["active_policy"], paths["snapshots"])
+            except Exception as exc:
+                out = {
+                    "ledger_integrity_ok": False,
+                    "ledger_integrity_detail": f"unable to complete ledger audit: {exc}",
+                    "authoritative_policy_status": "not_checked",
+                    "recovery_required": True,
+                    "recommendations": [
+                        "Check the audit error before resuming paid calls."
+                    ],
+                }
+            out["cli_authoritative_policy_status"] = out["authoritative_policy_status"]
+            if out.get("authoritative_policy_error"):
+                out["cli_authoritative_policy_error"] = out["authoritative_policy_error"]
+            if args.error_kind:
+                out["failure_action"] = classify_failure_action(args.error_kind, args.budget_mode)
+            return _emit(out)
+
+        try:
+            policy, policy_warning = load_active_or_fallback(
+                paths["active_policy"],
+                paths["snapshots"],
+                authoritative_version=authoritative_version,
+                authoritative_policy=authoritative_policy,
+            )
+        except PolicyError as exc:
+            if args.command in recovery_commands:
+                policy = load_default_policy()
+                policy_warning = str(exc)
+            else:
+                return _emit({"error": "PolicyError", "detail": str(exc)}, 2)
+        if authoritative_error:
+            policy_warning = (
+                f"{authoritative_error}; {policy_warning}" if policy_warning else authoritative_error
+            )
+
+        if args.command == "plan-deliberation":
+            task = _task_from_dict(_load_json_arg(args.input))
+            plan = decide_deliberation_level(
+                task,
+                tunable=policy.get("tunable", {}),
+                frozen_guardrails=policy.get("frozen_guardrails", {}),
+            )
+            return _emit({"task_id": task.task_id, "plan": plan.to_dict()})
+
+        if args.command == "validate-deliberation":
+            payload = _load_json_arg(args.input)
+            if args.mode == "phase1":
+                rep = validate_phase1_response(payload)
+                return _emit(rep.to_dict(), 0 if rep.overall_pass else 2)
+            if args.mode == "phase3":
+                known = {x.strip() for x in args.known_origins.split(",") if x.strip()} or None
+                rep = validate_phase3_response(payload, known_origin_ids=known)
+                return _emit(rep.to_dict(), 0 if rep.overall_pass else 2)
+            if args.mode == "arbitrate":
+                items = [
+                    EvidenceItem(
+                        evidence_id=e.get("evidence_id", f"ev_{i}"),
+                        priority=e["priority"],
+                        claim=e["claim"],
+                        source=e["source"],
+                        origin_id=e.get("origin_id", e["source"]),
+                        stance=e.get("stance", "neutral"),
+                        participant_id=e.get("participant_id", "unknown"),
+                        verified=_parse_bool(e.get("verified"), "verified", default=False),
+                    )
+                    for i, e in enumerate(payload if isinstance(payload, list) else payload.get("evidence", []))
+                ]
+                return _emit(arbitrate_evidence(items, frozen_guardrails=policy.get("frozen_guardrails", {})))
+            if args.mode == "action-convergence":
+                props = payload if isinstance(payload, list) else payload.get("proposals", [])
+                allow_short_circuit = bool(
+                    policy.get("tunable", {}).get("action_convergence_skips_cross_exam", True)
+                )
+                return _emit(evaluate_action_convergence(props, allow_short_circuit=allow_short_circuit).to_dict())
+            if args.mode == "anonymize":
+                props = payload if isinstance(payload, list) else payload.get("proposals", [])
+                return _emit({"proposals": anonymize_proposals(props)})
+            if args.mode == "lock-proposals":
+                props = payload if isinstance(payload, list) else payload.get("proposals", [])
+                return _emit(lock_initial_proposals(props))
+            if args.mode == "verify-lock":
+                if not isinstance(payload, dict) or "lock_record" not in payload or "proposals" not in payload:
+                    raise ValueError("verify-lock input must be a JSON object with 'lock_record' and 'proposals'.")
+                valid, errors = verify_initial_proposals_lock(payload["lock_record"], payload["proposals"])
+                return _emit({"valid": valid, "errors": errors}, 0 if valid else 2)
+            if args.mode == "classify-disagreement":
+                props = payload if isinstance(payload, list) else payload.get("proposals", [])
+                return _emit(classify_disagreement(props))
+
+        with Ledger(paths["db"]) as ledger:
+            if args.command == "route":
+                task = _task_from_dict(_load_json_arg(args.input))
+                models = [m.strip() for m in args.models.split(",") if m.strip()]
+                decision = route_task(task, policy, available_models=models, ledger=ledger)
+                if args.record:
+                    meta_to_store = dict(task.metadata) if isinstance(task.metadata, dict) else {}
+                    if decision.decision_snapshot:
+                        meta_to_store["decision_snapshot"] = decision.decision_snapshot
+                    ledger.record_task(
+                        task_id=task.task_id,
+                        task_class=task.task_class,
+                        summary=task.summary,
+                        risk_level=task.risk_level,
+                        reversible=task.reversible,
+                        mode=task.mode,
+                        budget_mode=task.budget_mode,
+                        task_budget_usd=decision.budget_plan.get("task_budget_usd"),
+                        max_calls=int(decision.budget_plan["max_calls"]),
+                        execution_path=decision.execution_path,
+                        deliberation_level=decision.deliberation_level,
+                        policy_version=decision.policy_version,
+                        system_mode=decision.system_mode,
+                        candidate_models=decision.candidate_models,
+                        excluded_models=decision.excluded_models,
+                        selection_probabilities=decision.selection_probabilities,
+                        is_exploration=decision.is_exploration,
+                        metadata=meta_to_store,
+                    )
+                out = decision.to_dict()
+                if policy_warning:
+                    out["policy_warning"] = policy_warning
+                return _emit(out, 0 if decision.execution_allowed else 2)
+
+            if args.command == "budget":
+                if args.budget_cmd == "status":
+                    snap = ledger.get_budget_snapshot(
+                        args.task_id, pricing_version=str(policy.get("pricing", {}).get("version", "unset"))
+                    )
+                    return _emit(snap.to_dict())
+                if args.budget_cmd == "check":
+                    snap = ledger.get_budget_snapshot(
+                        args.task_id, pricing_version=str(policy.get("pricing", {}).get("version", "unset"))
+                    )
+                    dec = evaluate_call_budget(
+                        snap,
+                        policy.get("pricing", {}),
+                        args.model,
+                        max_input_tokens=args.max_input_tokens,
+                        max_output_tokens=args.max_output_tokens,
+                        include_reasoning_tokens=args.reasoning_tokens,
+                    )
+                    return _emit(dec.to_dict(), 0 if dec.allowed else 2)
+                if args.budget_cmd == "reserve":
+                    rid = args.reservation_id or f"res_{uuid.uuid4().hex[:10]}"
+                    bind_pricing = (
+                        args.bind_pricing
+                        or args.max_input_tokens is not None
+                        or args.max_output_tokens is not None
+                        or args.reasoning_tokens is not None
+                    )
+                    try:
+                        dec = ledger.reserve_budget(
+                            rid,
+                            args.task_id,
+                            args.model,
+                            args.reserved_usd,
+                            call_id=args.call_id,
+                            pricing=policy.get("pricing", {}) if bind_pricing else None,
+                            max_input_tokens=args.max_input_tokens,
+                            max_output_tokens=args.max_output_tokens,
+                            include_reasoning_tokens=args.reasoning_tokens,
+                        )
+                    except BudgetError as exc:
+                        return _emit(
+                            {
+                                "allowed": False,
+                                "error": "BudgetError",
+                                "message": str(exc),
+                                "reservation_id": rid,
+                            },
+                            2,
+                        )
+                    return _emit({"reservation_id": rid, "status": "in_flight", "decision": dec.to_dict()})
+                if args.budget_cmd == "resolve":
+                    action = ledger.resolve_reservation(args.reservation_id, args.status, args.settled_usd)
+                    return _emit({"reservation_id": args.reservation_id, "action": action})
+                if args.budget_cmd == "reconcile":
+                    result = ledger.reconcile_call(
+                        call_id=args.call_id,
+                        cost_usd=args.cost_usd,
+                        status=args.status,
+                        cost_is_estimated=args.cost_is_estimated,
+                        input_tokens=args.input_tokens,
+                        output_tokens=args.output_tokens,
+                        reasoning_tokens=args.reasoning_tokens,
+                        cached_tokens=args.cached_tokens,
+                        notes=args.notes,
+                        reservation_id=args.reservation_id,
+                        reservation_status=args.reservation_status,
+                    )
+                    return _emit(result)
+
+            if args.command == "record":
+                data = _load_json_arg(args.input)
+                if args.record_cmd == "call":
+                    call_id = data.get("call_id") or f"call_{uuid.uuid4().hex[:10]}"
+                    idk = data.get("idempotency_key") or make_idempotency_key(
+                        data["task_id"],
+                        data["role"],
+                        data["phase"],
+                        int(data.get("round_index", 0)),
+                        data["model_id"],
+                        attempt=int(data.get("attempt", 0)),
+                    )
+                    inserted = ledger.record_call(
+                        call_id=call_id,
+                        idempotency_key=idk,
+                        task_id=data["task_id"],
+                        role=data["role"],
+                        phase=data["phase"],
+                        model_id=data["model_id"],
+                        model_version=data.get("model_version"),
+                        selection_probability=data.get("selection_probability"),
+                        is_exploration=_parse_bool(data.get("is_exploration"), "is_exploration", default=False),
+                        status=data.get("status", "completed"),
+                        input_tokens=data.get("input_tokens"),
+                        output_tokens=data.get("output_tokens"),
+                        reasoning_tokens=data.get("reasoning_tokens"),
+                        cached_tokens=data.get("cached_tokens"),
+                        cost_usd=data.get("cost_usd"),
+                        cost_is_estimated=_parse_bool(
+                            data.get("cost_is_estimated"), "cost_is_estimated", default=False
+                        ),
+                        latency_ms=data.get("latency_ms"),
+                        protocol_valid=_parse_optional_bool(data.get("protocol_valid"), "protocol_valid"),
+                        compliance_layer=data.get("compliance_layer"),
+                        error_kind=data.get("error_kind"),
+                        notes=data.get("notes", ""),
+                    )
+                    return _emit({"inserted": inserted, "call_id": call_id, "idempotency_key": idk})
+                if args.record_cmd == "outcome":
+                    ledger.record_outcome(
+                        task_id=data["task_id"],
+                        status=data["status"],
+                        verification_type=data.get("verification_type", "none"),
+                        first_pass_success=_parse_optional_bool(
+                            data.get("first_pass_success"), "first_pass_success"
+                        ),
+                        rework_required=_parse_optional_bool(data.get("rework_required"), "rework_required"),
+                        positive_correction=_parse_optional_bool(
+                            data.get("positive_correction"), "positive_correction"
+                        ),
+                        negative_flip=_parse_optional_bool(data.get("negative_flip"), "negative_flip"),
+                        protocol_violation=_parse_bool(
+                            data.get("protocol_violation"), "protocol_violation", default=False
+                        ),
+                        experiment_group=data.get("experiment_group"),
+                        summary=data.get("summary", ""),
+                    )
+                    return _emit({"recorded": True, "task_id": data["task_id"]})
+                if args.record_cmd == "attribution":
+                    ledger.record_attribution(
+                        task_id=data["task_id"],
+                        participant_id=data["participant_id"],
+                        role=data["role"],
+                        model_id=data["model_id"],
+                        contribution=data["contribution"],
+                        evidence_ref=data.get("evidence_ref"),
+                        notes=data.get("notes", ""),
+                    )
+                    return _emit({"recorded": True, "task_id": data["task_id"]})
+
+            if args.command == "history":
+                return _emit({"tasks": ledger.list_tasks_with_outcomes(args.task_class, args.limit)})
+
+            if args.command == "capabilities":
+                tunable = policy.get("tunable", {})
+                profiles = build_capability_profiles(
+                    ledger,
+                    min_samples=int(tunable.get("min_samples_for_model_preference", 20)),
+                    half_life_days=float(tunable.get("half_life_days", 30.0)),
+                    drift_window_size=int(tunable.get("drift_window_size", 10)),
+                    drift_drop_threshold=float(tunable.get("drift_drop_threshold", 0.25)),
+                )
+                return _emit({"profiles": profiles})
+
+            if args.command == "evaluate":
+                if args.mode == "metrics":
+                    return _emit(compute_metrics(ledger, args.task_class, args.group))
+                if args.mode == "experiments":
+                    return _emit(compare_experiment_groups(ledger))
+                if args.mode == "attributions":
+                    return _emit({"attributions": summarize_attributions(ledger)})
+
+            if args.command == "diagnose":
+                return _emit(diagnose_ledger(ledger, policy=policy))
+
+            if args.command == "shadow":
+                task = _task_from_dict(_load_json_arg(args.input))
+                cand_entry = ledger.get_policy_version(args.candidate_version)
+                if not cand_entry:
+                    raise PolicyError(f"Unknown candidate policy version: {args.candidate_version}")
+                models = [m.strip() for m in args.models.split(",") if m.strip()]
+                cmp_res = compare_shadow_policies(
+                    task, policy, cand_entry["policy"], available_models=models, ledger=ledger
+                )
+                if args.record:
+                    try:
+                        ledger.get_budget_snapshot(task.task_id)
+                    except KeyError:
+                        base_dec = cmp_res["baseline"]
+                        meta_to_store = dict(task.metadata) if isinstance(task.metadata, dict) else {}
+                        if isinstance(base_dec.get("decision_snapshot"), dict) and base_dec["decision_snapshot"]:
+                            meta_to_store["decision_snapshot"] = base_dec["decision_snapshot"]
+                        ledger.record_task(
+                            task_id=task.task_id,
+                            task_class=task.task_class,
+                            summary=task.summary,
+                            risk_level=task.risk_level,
+                            reversible=task.reversible,
+                            mode=task.mode,
+                            budget_mode=task.budget_mode,
+                            task_budget_usd=base_dec.get("budget_plan", {}).get("task_budget_usd"),
+                            max_calls=int(base_dec.get("budget_plan", {}).get("max_calls", 6)),
+                            execution_path=base_dec["execution_path"],
+                            deliberation_level=base_dec["deliberation_level"],
+                            policy_version=base_dec["policy_version"],
+                            system_mode=base_dec["system_mode"],
+                            candidate_models=base_dec.get("candidate_models", []),
+                            excluded_models=base_dec.get("excluded_models", []),
+                            selection_probabilities=base_dec.get("selection_probabilities", {}),
+                            is_exploration=bool(base_dec.get("is_exploration", False)),
+                            metadata=meta_to_store,
+                        )
+                    ledger.record_shadow_comparison(
+                        task_id=task.task_id,
+                        baseline_policy_version=cmp_res["baseline_version"],
+                        candidate_policy_version=cmp_res["candidate_version"],
+                        baseline_recommendation=cmp_res["baseline"],
+                        candidate_recommendation=cmp_res["candidate"],
+                        diff_summary=cmp_res["diff_summary"],
+                    )
+                return _emit(cmp_res)
+
+            if args.command == "policy":
+                if args.policy_cmd == "show":
+                    out = {"policy": policy}
+                    if policy_warning:
+                        out["warning"] = policy_warning
+                    return _emit(out)
+                if args.policy_cmd == "list":
+                    return _emit({"versions": ledger.list_policy_versions()})
+                if args.policy_cmd == "propose":
+                    updates = _load_json_arg(args.updates)
+                    cand = propose_policy_candidate(
+                        baseline=policy,
+                        new_version=args.version,
+                        tunable_updates=updates,
+                        description=args.description,
+                        ledger=ledger,
+                        system_mode=args.system_mode,
+                    )
+                    return _emit({"status": "draft", "candidate": cand})
+                if args.policy_cmd == "gate":
+                    use_groups = args.baseline_group is not None or args.candidate_group is not None
+                    use_json = args.baseline_heldout is not None or args.candidate_heldout is not None
+                    if use_groups and use_json:
+                        raise ValueError(
+                            "Provide either (--baseline-group and --candidate-group) or "
+                            "(--baseline-heldout and --candidate-heldout), not both."
+                        )
+                    if use_groups:
+                        if not (args.baseline_group and args.candidate_group):
+                            raise ValueError("Both --baseline-group and --candidate-group are required.")
+                        ok, reasons, base_ho, cand_ho = gate_policy_from_ledger(
+                            ledger=ledger,
+                            baseline_policy=policy,
+                            candidate_version=args.candidate_version,
+                            baseline_group=args.baseline_group,
+                            candidate_group=args.candidate_group,
+                            min_heldout_samples=args.min_samples,
+                            enforce_policy_version_binding=not args.no_enforce_version_binding,
+                        )
+                        return _emit(
+                            {
+                                "approved": ok,
+                                "reasons": reasons,
+                                "baseline_heldout": base_ho,
+                                "candidate_heldout": cand_ho,
+                            },
+                            0 if ok else 2,
+                        )
+                    if not (args.baseline_heldout and args.candidate_heldout):
+                        raise ValueError(
+                            "Provide either (--baseline-group and --candidate-group) or "
+                            "(--baseline-heldout and --candidate-heldout)."
+                        )
+                    cand_entry = ledger.get_policy_version(args.candidate_version)
+                    if not cand_entry:
+                        raise PolicyError(f"Unknown candidate policy version: {args.candidate_version}")
+                    ok, reasons = gate_policy_promotion(
+                        policy,
+                        cand_entry["policy"],
+                        _load_json_arg(args.baseline_heldout),
+                        _load_json_arg(args.candidate_heldout),
+                        min_heldout_samples=args.min_samples,
+                        ledger=ledger,
+                    )
+                    return _emit({"approved": ok, "reasons": reasons}, 0 if ok else 2)
+                if args.policy_cmd == "activate":
+                    activated = activate_policy(
+                        ledger,
+                        args.version,
+                        paths["active_policy"],
+                        paths["snapshots"],
+                        cooldown_hours=args.cooldown_hours,
+                        force_cooldown_override=args.force_cooldown_override,
+                    )
+                    return _emit({"status": "active", "version": activated["version"]})
+                if args.policy_cmd == "rollback":
+                    restored = rollback_policy(
+                        ledger,
+                        target_version=args.to_version,
+                        from_version=str(policy.get("version")),
+                        active_path=paths["active_policy"],
+                        snapshots_dir=paths["snapshots"],
+                        reason=args.reason,
+                    )
+                    return _emit({"status": "rolled_back", "active_version": restored["version"]})
+
+            if args.command == "replay":
+                baseline_pol = _resolve_policy_ref(args.baseline, ledger, policy)
+                candidate_pol = _resolve_policy_ref(args.candidate, ledger, policy)
+                models_override = [m.strip() for m in args.models.split(",") if m.strip()] or None
+                report = run_offline_replay(
+                    ledger=ledger,
+                    baseline_policy=baseline_pol,
+                    candidate_policy=candidate_pol,
+                    available_models=models_override,
+                    limit=args.limit,
+                    replay_mode=args.mode,
+                )
+                return _emit(report)
+
+            if args.command == "experiment":
+                runner = ExperimentRunner(ledger)
+                if args.experiment_cmd == "create":
+                    cases = _load_json_arg(args.cases)
+                    if not isinstance(cases, list):
+                        raise ValueError("--cases must be a JSON list of case objects.")
+                    groups = [g.strip() for g in args.groups.split(",") if g.strip()]
+                    cfg = _load_json_arg(args.config) if args.config else None
+                    run_id = args.run_id or f"exp_{uuid.uuid4().hex[:10]}"
+                    run = runner.create_run(
+                        run_id=run_id,
+                        name=args.name,
+                        cases=cases,
+                        groups=groups,
+                        budget_usd=args.budget_usd,
+                        config=cfg,
+                    )
+                    return _emit({"created": True, "run": run})
+                if args.experiment_cmd == "list":
+                    return _emit({"runs": ledger.list_experiment_runs(limit=args.limit)})
+                if args.experiment_cmd == "status":
+                    run = ledger.get_experiment_run(args.run_id)
+                    if not run:
+                        raise KeyError(f"Unknown experiment run_id: {args.run_id}")
+                    items = ledger.list_experiment_items(args.run_id, status=args.item_status)
+                    counts: Dict[str, int] = {}
+                    for it in items:
+                        st = str(it.get("status", "unknown"))
+                        counts[st] = counts.get(st, 0) + 1
+                    return _emit({"run": run, "status_counts": counts, "items": items})
+                if args.experiment_cmd == "summary":
+                    return _emit(runner.summarize_run(args.run_id))
+                if args.experiment_cmd == "resume":
+                    raw_results = _load_json_arg(args.results)
+                    lookup: Dict[str, Any] = {}
+                    if isinstance(raw_results, list):
+                        for entry in raw_results:
+                            if not isinstance(entry, dict) or "case_id" not in entry or "experiment_group" not in entry:
+                                raise ValueError(
+                                    "Each item in --results list must be a JSON object with 'case_id' and 'experiment_group'."
+                                )
+                            key = f"{entry['case_id']}:{entry['experiment_group']}"
+                            lookup[key] = entry.get("result", entry)
+                    elif isinstance(raw_results, dict):
+                        lookup = dict(raw_results)
+                    else:
+                        raise ValueError("--results must be a JSON list or dict keyed by 'case_id:group'.")
+
+                    def _offline_executor(payload: Dict[str, Any], group: str) -> Dict[str, Any]:
+                        case_id = str(payload.get("case_id", ""))
+                        key = f"{case_id}:{group}"
+                        if key not in lookup:
+                            raise OfflineResultMissing(
+                                f"Offline result missing for {key}; item remains pending without consuming attempts."
+                            )
+                        return lookup[key]
+
+                    res = runner.resume_run(
+                        args.run_id,
+                        executor=_offline_executor,
+                        max_retries=args.max_retries,
+                    )
+                    return _emit(res)
+                if args.experiment_cmd == "reconcile":
+                    parsed_result = _load_json_arg(args.result) if args.result is not None else None
+                    if parsed_result is not None and not isinstance(parsed_result, dict):
+                        raise ValueError("--result must be a JSON object.")
+                    res = ledger.reconcile_experiment_item(
+                        run_id=args.run_id,
+                        case_id=args.case_id,
+                        experiment_group=args.group,
+                        outcome=args.outcome,
+                        actual_cost_usd=args.actual_cost_usd,
+                        reserved_usd=args.reserved_usd,
+                        success=_parse_optional_bool(args.success, "success"),
+                        latency_ms=args.latency_ms,
+                        protocol_violation=args.protocol_violation,
+                        error_message=args.error_message,
+                        result=parsed_result,
+                        task_id=args.task_id,
+                    )
+                    return _emit(res)
+
+            if args.command == "workflow":
+                if args.workflow_cmd == "start":
+                    task = _task_from_dict(_load_json_arg(args.input))
+                    res = workflow_start(
+                        ledger,
+                        task,
+                        tunable=policy.get("tunable", {}),
+                        frozen_guardrails=policy.get("frozen_guardrails", {}),
+                    )
+                    return _emit(res)
+                if args.workflow_cmd == "next":
+                    return _emit(workflow_next(ledger, args.task_id))
+                if args.workflow_cmd == "submit":
+                    payload = _load_json_arg(args.input)
+                    res = workflow_submit(
+                        ledger,
+                        args.task_id,
+                        stage=args.stage,
+                        payload=payload,
+                        reason=args.reason,
+                        has_new_evidence=args.has_new_evidence,
+                        frozen_guardrails=policy.get("frozen_guardrails", {}),
+                    )
+                    return _emit(res)
+                if args.workflow_cmd == "verify":
+                    res = workflow_verify(
+                        ledger,
+                        args.task_id,
+                        status=args.status,
+                        verification_type=args.verification_type,
+                        summary=args.summary,
+                        evidence_ref=args.evidence_ref,
+                    )
+                    return _emit(res)
+                if args.workflow_cmd == "resolve":
+                    res = workflow_resolve(
+                        ledger,
+                        args.task_id,
+                        disagreement_id=args.disagreement_id,
+                        resolution=args.resolution,
+                        evidence_refs=list(args.evidence_refs),
+                        resolved_by=args.resolved_by,
+                        user_confirmation_ref=args.user_confirmation_ref,
+                    )
+                    return _emit(res)
+                if args.workflow_cmd == "finalize":
+                    dissent = [d.strip() for d in args.dissent.split(",") if d.strip()]
+                    res = workflow_finalize(
+                        ledger,
+                        args.task_id,
+                        summary=args.summary,
+                        preserved_dissent=dissent,
+                        require_verification=not args.allow_unverified,
+                    )
+                    return _emit(res)
+                if args.workflow_cmd == "resume":
+                    return _emit(workflow_resume(ledger, args.task_id))
+
+            if args.command == "export-audit":
+                return _emit({"events": ledger.list_audit_events(args.limit)})
+
+        return _emit({"error": "Unhandled command"}, 1)
+    except ProtocolError as exc:
+        return _emit({"error": "ProtocolError", "message": str(exc)}, 2)
+    except Exception as exc:
+        return _emit({"error": type(exc).__name__, "message": str(exc)}, 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

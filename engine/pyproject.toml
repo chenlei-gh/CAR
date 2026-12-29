@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cost-aware-router-engine"
+version = "0.1.0"
+description = "Local deterministic experience, budget, deliberation-protocol, routing, and controlled-evolution engine for Zed native multi-agent workflows."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+car = "cost_aware_router.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
