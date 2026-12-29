@@ -67,7 +67,14 @@ Other skills, roles, and references link here rather than repeating these rules.
 When an initialized `car` CLI is available and local logging is authorized:
 
 - **Planning (optional, complex phases):** `car models --health` once per relevant phase when timings matter; `car route --explain` for the current phase only (stop and request authorization if `execution_allowed` is `false`/`blocked`; never dispatch directly from a shadow or cascade proposal).
-- **Recording:** Prefer one atomic `car sample record --input <json>` separating `tasks`, every `calls` attempt (failures/timeouts/retries separately), `outcomes`, and `attributions`. Set `latency_ms` / `started_at`+`ended_at` **only** with `duration_source` in `end_to_end|host|manual` (reject `is_batch_shared=true`; never guess from chat text). Only `deterministic`/`human` verification + non-empty `evidence_ref` + concrete `model_id != 'unknown'` + `contribution` writes `attributions`.
+- **Recording:** Prefer one atomic `car sample record --input <json>` with top-level `task` (dict), `attempts` (list; failures/timeouts/retries separately), `outcome` (dict), and `attributions` (list). Minimal example (valid `contribution`: `initial_correct|initial_flawed|caught_defect|fixed_defect|valid_arbitration|sycophantic_flip|negative_flip|unknown`):
+  ```json
+  {"task":{"task_id":"t1","task_class":"standard_bugfix","risk_level":"low"},
+   "attempts":[{"call_id":"c1","role":"executor","model_id":"<exact-id>","status":"completed"}],
+   "outcome":{"status":"pass","verification_type":"deterministic"},
+   "attributions":[{"role":"executor","model_id":"<exact-id>","contribution":"initial_correct","evidence_ref":"pytest:pass"}]}
+  ```
+  Set `latency_ms` / `started_at`+`ended_at` **only** with `duration_source` in `end_to_end|host|manual` (reject `is_batch_shared=true`; never guess from chat text). Only `deterministic`/`human` verification + non-empty `evidence_ref` + concrete `model_id != 'unknown'` + non-`unknown` `contribution` writes `attributions`.
 - **Legacy fallback:** `car experience add` requires a fresh 32-char lowercase hex `event_id` per failed attempt and per final outcome (reuse only when retrying the same write command). Never store raw prompts, code, credentials, or fabricated fees.
 - If CLI/ledger is uninitialized, report skipped recording; do not initialize or invent results.
 

@@ -7,6 +7,8 @@ results reliably without fragile text scraping.
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import difflib
 import json
 import sys
 import uuid
@@ -358,7 +360,48 @@ def _resolve_policy_ref(
     raise PolicyError(f"Unknown policy version or file path: {ref}")
 
 
+class TaskInputError(ValueError):
+    """Raised when task JSON input violates the TaskSpec CLI contract."""
+
+
+_TASK_ALLOWED_FIELDS = frozenset(f.name for f in dataclasses.fields(TaskSpec))
+_TASK_FIELD_ALIAS_HINTS: Dict[str, str] = {
+    "task_type": "task_class",
+    "type": "task_class",
+    "impact": "risk_level",
+    "risk": "risk_level",
+    "severity": "risk_level",
+    "disagreement_present": "existing_disagreement",
+    "has_disagreement": "existing_disagreement",
+}
+
+
 def _task_from_dict(data: Dict[str, Any]) -> TaskSpec:
+    if not isinstance(data, dict):
+        raise TaskInputError(
+            f"Task input must be a JSON object, got {type(data).__name__}."
+        )
+    unknown = sorted(set(data.keys()) - _TASK_ALLOWED_FIELDS)
+    if unknown:
+        hints: List[str] = []
+        allowed_sorted = sorted(_TASK_ALLOWED_FIELDS)
+        for key in unknown:
+            mapped = _TASK_FIELD_ALIAS_HINTS.get(key)
+            if mapped:
+                hints.append(f"{key} -> {mapped}")
+            else:
+                close = difflib.get_close_matches(key, allowed_sorted, n=1, cutoff=0.6)
+                if close:
+                    hints.append(f"{key} -> did you mean {close[0]}?")
+        hint_part = f" Hints: {'; '.join(hints)}." if hints else ""
+        raise TaskInputError(
+            f"Unknown task field(s) rejected: {', '.join(unknown)}.{hint_part} "
+            f"Use 'metadata' for custom caller fields. "
+            f"Allowed fields: {', '.join(allowed_sorted)}."
+        )
+    metadata = data.get("metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise TaskInputError(f"metadata must be a JSON object, got {type(metadata).__name__}.")
     task_id = data.get("task_id") or f"task_{uuid.uuid4().hex[:10]}"
     return TaskSpec(
         task_id=task_id,
@@ -1746,6 +1789,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
     except ProtocolError as exc:
         return _emit({"error": "ProtocolError", "message": str(exc)}, 2)
+    except TaskInputError as exc:
+        return _emit({"error": "TaskInputError", "message": str(exc)}, 2)
     except Exception as exc:
         return _emit({"error": type(exc).__name__, "message": str(exc)}, 1)
 
