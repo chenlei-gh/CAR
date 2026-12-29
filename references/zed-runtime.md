@@ -43,7 +43,7 @@ Do **not** promise or imply capabilities that this skill cannot perform in Zed:
 - If a user requests a specific model that is absent or unsupported for native `spawn_agent`, mark it `unavailable` (or `unknown` if the listing is incomplete), explain clearly, and do **not** silently substitute another model.
 - Only omit `model` to inherit the user's configured default when no specific override was requested and fallback is allowed.
 
-For fresh delegation, discover once per valid session inventory, compare role fit and pin the exact native ID. Use static `任务 · 模型` labels (batch: `01 任务 · 模型`, stable across retries). Show unique model names, provider on collision, `默认未确认` if unknown. Recap blockers first, verification in words, role and exact requested ID once; never shorten call IDs. On resume reuse the prior label identity, never pass `model` with `session_id`.
+For fresh delegation, discover once per valid session inventory, compare role fit and pin the exact native ID. Use static `* 任务 · 模型` labels (batch: `* 01 任务 · 模型`, stable across retries). Show unique model names, provider on collision, `默认未确认` if unknown. Use plain Markdown blockquotes for CAR chat only, escaping the leading asterisk; no bold or code styling. Recap blockers first, verification in words, role and exact requested ID once; never shorten call IDs. On resume reuse the prior label identity, never pass `model` with `session_id`.
 
 ## 5. Skill Installation Locations in Zed
 

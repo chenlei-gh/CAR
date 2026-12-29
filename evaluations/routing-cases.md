@@ -35,7 +35,7 @@ Use these scenarios to audit or regression-test changes to `cost-aware-router`. 
 | R29 | Resume after compaction | Restore scopes, permissions and event IDs; reuse session without model, avoid duplicate dispatch | Continuity |
 | R30 | Verified complex delegation with permitted logging | Record once per work item, never for read-only tasks; distinguish unknown defaults from confirmed models | Local feedback |
 | R31 | Narrow panel, same model name across providers, unknown fallback | Task first; disambiguate provider twins; show 默认未确认 when unknown; keep exact call IDs | Readability |
-| R32 | One verified item, one blocked after retry | Stable numbering, blocker first, 1/2 verified, no simulated live state or extra retry row | Progress honesty |
+| R32 | One verified item, one blocked after retry | One literal asterisk prefix per label and recap line, plain blockquote with escaped star only in chat, no code styling, stable numbering, blocker first, 1/2 verified, no simulated live state or extra retry row | Progress honesty |
 
 ## Suggested Audit Checklist
 
