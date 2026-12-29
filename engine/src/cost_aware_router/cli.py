@@ -1171,7 +1171,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.command == "route":
                 task = _task_from_dict(_load_json_arg(args.input))
                 models = [m.strip() for m in args.models.split(",") if m.strip()]
-                decision = route_task(task, policy, available_models=models, ledger=ledger)
+                decision = route_task(
+                    task,
+                    policy,
+                    available_models=models,
+                    ledger=ledger,
+                    include_scheduler=bool(args.explain or args.record),
+                )
                 if args.record:
                     meta_to_store = dict(task.metadata) if isinstance(task.metadata, dict) else {}
                     if decision.decision_snapshot:

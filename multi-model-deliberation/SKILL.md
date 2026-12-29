@@ -26,7 +26,7 @@ Skip this skill and handle directly when **any** of the following holds:
 - The question is purely factual and verifiable directly with tools (code, tests, schemas, docs).
 - The task is low-risk, easily reversible, and has an obvious solution.
 - A single check or edit settles the uncertainty faster than multiple model calls.
-- The user did not ask for deliberation and no material disagreement exists.
+- The user did not ask for deliberation, no material disagreement exists, **and** the decision is not high-impact/hard-to-reverse with material uncertainty (for high-impact irreversible decisions that cheap tool checks cannot settle, trigger `D1`/`D2` even without prior disagreement).
 
 ## Deliberation Levels (Distinct from Execution Paths)
 

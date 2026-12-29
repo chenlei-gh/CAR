@@ -41,6 +41,7 @@ def route_task(
     ledger: Optional[Ledger] = None,
     rng_seed: Optional[int] = None,
     capability_profiles: Optional[Dict[str, Dict[str, Any]]] = None,
+    include_scheduler: Optional[bool] = None,
 ) -> RoutingDecision:
     """Compute a transparent, bounded routing decision and role plan."""
     tunable = policy.get("tunable", {})
@@ -198,19 +199,20 @@ def route_task(
     scheduler_mode = tunable.get("scheduler_mode", "shadow")
     use_profiles = system_mode in ("assist", "adaptive")
     active = scheduler_mode == "active" and use_profiles
+    run_scheduler = scheduler_mode != "off" and (active or include_scheduler is not False)
     scheduler_blocked = False
     observed = {}
     if roles and candidates:
         if capability_profiles is not None:
             observed = capability_profiles
-        elif ledger is not None and (use_profiles or scheduler_mode != "off"):
+        elif ledger is not None and (use_profiles or run_scheduler):
             observed = build_capability_profiles(
                 ledger=ledger,
                 min_samples=int(tunable.get("min_samples_for_model_preference", 20)),
                 half_life_days=float(tunable.get("half_life_days", 30.0)),
                 drift_window_size=int(tunable.get("drift_window_size", 10)),
                 drift_drop_threshold=float(tunable.get("drift_drop_threshold", 0.25)),
-                include_observations=scheduler_mode != "off",
+                include_observations=run_scheduler,
             )
         if use_profiles:
             profiles = observed
@@ -223,7 +225,7 @@ def route_task(
             policy=policy,
             rng_seed=rng_seed,
         )
-        if scheduler_mode != "off":
+        if run_scheduler:
             groups = []
             offset = 0
             for phase in phases:
@@ -403,7 +405,7 @@ def route_task(
         "task": task.to_dict(),
         "available_models": list(candidates),
         "policy_version": policy_version,
-        "capability_profiles": observed if scheduler_mode != "off" else profiles,
+        "capability_profiles": observed if run_scheduler else profiles,
     }
 
     return RoutingDecision(

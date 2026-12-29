@@ -284,3 +284,31 @@ class SchedulerIntegration(unittest.TestCase):
             self.assertEqual(code, 0, rec2)
             self.assertEqual(rec2['policy_consistency'], 'consistent')
             self.assertEqual(rec2['active_policy_version'], 'v4-pricing-post-rb')
+
+    def test_plain_route_skips_shadow_scheduler_and_active_stays_enforced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _init(tmp)
+            task_json = json.dumps({'task_id': 'lite-1', 'task_class': 'complex_bugfix', 'risk_level': 'medium'})
+            code, plain = _run_cli('--data-dir', tmp, 'route', '--input', task_json, '--models', 'p/a,p/b')
+            self.assertEqual(code, 0, plain)
+            self.assertNotIn('scheduler', plain['phase_plan'])
+            self.assertNotIn('explanation', plain)
+
+            code, explained = _run_cli('--data-dir', tmp, 'route', '--input', task_json, '--models', 'p/a,p/b', '--explain')
+            self.assertEqual(code, 0, explained)
+            self.assertIn('scheduler', explained['phase_plan'])
+            self.assertEqual(explained['explanation']['mode'], 'shadow')
+
+        policy = load_default_policy()
+        policy['system_mode'] = 'assist'
+        policy['tunable']['scheduler_mode'] = 'active'
+        task = TaskSpec('active-guard', 'research', independent_subtasks=2)
+        decision = route_task(
+            task,
+            policy,
+            ['m'],
+            capability_profiles={'m': {'latency': {'health': 'open'}}},
+            include_scheduler=False,
+        )
+        self.assertFalse(decision.execution_allowed)
+        self.assertEqual(decision.selected_models, [])

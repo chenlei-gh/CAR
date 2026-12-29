@@ -23,7 +23,6 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .models import (
-    DELIBERATION_LEVELS,
     DISAGREEMENT_TYPES,
     EVIDENCE_PRIORITIES,
     EVIDENCE_PRIORITY_RANK,

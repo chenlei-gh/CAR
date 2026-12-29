@@ -30,8 +30,8 @@ After initial scoping and **before** broad reads or edits, choose one: direct (w
 | **L4** | External provider/agent | Required tool/modality unavailable natively |
 
 - **Explore:** Keep quick lookups in L1. For ≥2 independent deep investigations, use parallel read-only researchers returning cited summaries, not raw dumps.
-- **Implement:** Freeze shared contracts first. Dispatch concurrent executors only for disjoint files/resources; serialize shared locks, DBs, builds, and generated files.
-- **Reassess & Stall:** Stop repeating scans after 2 batches without new evidence or unchanged rereads; name the gap and act, delegate boundedly, or block. At phase changes, stalls, or compaction, preserve verified results and re-plan only remaining work (announce changes as `路由调整`). On compaction, resume from observable state and post verified progress + next action once.
+- **Implement:** Freeze shared contracts first. For ≥2 ready independent slices, proactively dispatch concurrent authorized executors only for disjoint files/resources; serialize shared locks, DBs, builds, and generated files.
+- **Reassess & Stall:** Stop repeating scans after 2 batches without new evidence or unchanged rereads; name the gap and act, delegate boundedly, or block. At phase changes, stalls, or compaction, preserve verified results and re-plan only remaining work (announce changes as `路由调整`). On compaction, resume from observable state, check outstanding sessions and event IDs before retrying, and post verified progress + next action once.
 - **Modes:** `auto` (default), `economy`, `balanced`, `quality`, `speed`. Modes shift weights only; none weaken correctness, safety, verification, or authorization.
 - **Notice:** Post one visible notice even with 0 subagents (suppress on Fast Path, child agents, and output-only contracts). Add the `主代理` line **only** if the current host explicitly supplies the active model name — never print placeholders or query stores just for it:
 
@@ -56,7 +56,7 @@ After initial scoping and **before** broad reads or edits, choose one: direct (w
 Other skills, roles, and references link here rather than repeating these rules.
 
 - Call `list_agents_and_models` before fresh delegation or explicit selection; reuse a valid session inventory and refresh only on config change or selection failure.
-- Pass only exact `models[].id` from the native entry (`is_native: true`). Pin even a selected default; omit only for allowed inheritance. Never silently substitute a requested model, and **never** combine `session_id` with `model`.
+- Pass only exact `models[].id` from the native entry (`is_native: true`). Compare candidates by role fit, reliability, constraints, and known total cost; prefer complementary models for independent review when useful (not diversity quotas). Pin even a selected default; omit only for allowed inheritance. Never silently substitute a requested model, and **never** combine `session_id` with `model`.
 - **Labels:** Plain single-line `* 任务` (batch: `* 01 任务`, keep number across retries/compaction, action first, no brackets/paths/Markdown/status). Do **not** repeat the model name when `model` is passed (Zed appends `· <model>`); add `· <provider>` only for cross-provider name collisions, or `· 默认未确认` only when `model` is omitted for allowed inheritance. Never include UI labels in blind prompts.
 - **Chat lines:** Prefix each CAR notice/recap line with `> \* ` (plain blockquote, blank quoted line between items, no bold/code styling; leave ordinary prose and native labels unchanged).
 - **Recap:** Single item inline. For batches: `* 已验证 1/2 · 阻塞 1`, then one line per item with blockers first (`* 阻塞 · 02 接口审查 · 缺少契约`), using `已验证` / `待验证` / `部分通过` / `失败` / `阻塞`, then list role and exact requested ID once below.
@@ -66,7 +66,7 @@ Other skills, roles, and references link here rather than repeating these rules.
 
 When an initialized `car` CLI is available and local logging is authorized:
 
-- **Planning (optional, complex phases):** `car models --health` once per relevant phase when timings matter; `car route --explain` for the current phase only (check `execution_allowed`; shadow/cascade are advisory).
+- **Planning (optional, complex phases):** `car models --health` once per relevant phase when timings matter; `car route --explain` for the current phase only (stop and request authorization if `execution_allowed` is `false`/`blocked`; never dispatch directly from a shadow or cascade proposal).
 - **Recording:** Prefer one atomic `car sample record --input <json>` separating `tasks`, every `calls` attempt (failures/timeouts/retries separately), `outcomes`, and `attributions`. Set `latency_ms` / `started_at`+`ended_at` **only** with `duration_source` in `end_to_end|host|manual` (reject `is_batch_shared=true`; never guess from chat text). Only `deterministic`/`human` verification + non-empty `evidence_ref` + concrete `model_id != 'unknown'` + `contribution` writes `attributions`.
 - **Legacy fallback:** `car experience add` requires a fresh 32-char lowercase hex `event_id` per failed attempt and per final outcome (reuse only when retrying the same write command). Never store raw prompts, code, credentials, or fabricated fees.
 - If CLI/ledger is uninitialized, report skipped recording; do not initialize or invent results.

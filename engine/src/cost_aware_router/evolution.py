@@ -130,26 +130,6 @@ def diagnose_ledger(
     }
 
 
-def generate_candidate_regression_case(
-    case_id: str,
-    task_row: Dict[str, Any],
-    expected: Dict[str, Any],
-    rationale: str,
-) -> Dict[str, Any]:
-    """Turn a confirmed failure into a structured candidate regression fixture."""
-    return {
-        "id": case_id,
-        "status": "candidate_requires_human_review",
-        "created_at": utc_now_iso(),
-        "source_task_id": task_row.get("task_id"),
-        "task_class": task_row.get("task_class"),
-        "risk_level": task_row.get("risk_level"),
-        "reversible": bool(task_row.get("reversible", 1)),
-        "rationale": rationale,
-        "expected": expected,
-    }
-
-
 def propose_policy_candidate(
     baseline: Dict[str, Any],
     new_version: str,
@@ -498,7 +478,10 @@ def promote_or_rollback_check(
     baseline_cost_per_success: Optional[float],
     recent_cost_per_success: Optional[float],
 ) -> Tuple[bool, Optional[str]]:
-    """Return (should_rollback, reason) for an active promoted policy."""
+    """Return (should_rollback, reason) as an advisory offline rollback check.
+
+    Note: not invoked automatically by ``route_task`` or ``car policy rollback``.
+    """
     tunable = baseline_policy.get("tunable", {})
     max_viol = int(tunable.get("rollback_violation_count", 2))
     max_cost_reg = float(tunable.get("rollback_cost_regression_ratio", 0.1))

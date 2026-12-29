@@ -12,7 +12,7 @@ Implements:
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 USD_SCALE = 100_000_000  # 1e-8 USD precision (matches 8-decimal ledger storage)
 

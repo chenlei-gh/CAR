@@ -24,7 +24,7 @@ from .deliberation import (
     verify_initial_proposals_lock,
 )
 from .evolution import gate_policy_promotion
-from .ledger import Ledger, compute_experiment_run_status
+from .ledger import Ledger
 from .models import EXPERIMENT_GROUPS, TaskSpec
 from .policy import build_candidate_policy, load_default_policy
 from .routing import compare_shadow_policies, route_task

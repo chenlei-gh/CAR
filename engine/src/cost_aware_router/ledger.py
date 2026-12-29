@@ -38,7 +38,6 @@ from .models import (
     TASK_CLASSES,
     VERIFICATION_TYPES,
     BudgetSnapshot,
-    EvidenceItem,
     utc_now_iso,
 )
 
@@ -1364,35 +1363,6 @@ class Ledger:
             estimated_cost_calls=int(call_stats["estimated_calls"]),
         )
 
-    def record_evidence(self, task_id: str, items: Iterable[EvidenceItem]) -> None:
-        now = utc_now_iso()
-        item_list = list(items)
-        for item in item_list:
-            assert_no_secret(item.claim, "evidence.claim")
-            assert_no_secret(item.source, "evidence.source")
-        with self.transaction():
-            for item in item_list:
-                self._conn.execute(
-                    """
-                    INSERT OR REPLACE INTO evidence_items (
-                        evidence_id, task_id, priority, claim, source, origin_id,
-                        stance, participant_id, verified, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        item.evidence_id,
-                        task_id,
-                        item.priority,
-                        item.claim,
-                        item.source,
-                        item.origin_id,
-                        item.stance,
-                        item.participant_id,
-                        1 if item.verified else 0,
-                        now,
-                    ),
-                )
-
     def record_transition(
         self,
         task_id: str,
@@ -1815,41 +1785,6 @@ class Ledger:
             results.append(data)
         return results
 
-    def try_reserve_experiment_budget(
-        self,
-        run_id: str,
-        reserve_usd: float,
-    ) -> Tuple[bool, float, Optional[float]]:
-        """Atomically check and reserve reserve_usd in integer units inside BEGIN IMMEDIATE.
-
-        Returns (reserved, spent_usd_after, budget_usd).
-        """
-        if not _is_non_negative_number(reserve_usd):
-            raise BudgetError(
-                f"reserve_usd must be finite non-negative (got {reserve_usd!r})"
-            )
-        reserve_units = usd_to_units(float(reserve_usd))
-        now = utc_now_iso()
-        with self.transaction():
-            row = self._conn.execute(
-                "SELECT budget_usd, spent_usd FROM experiment_runs WHERE run_id = ?",
-                (run_id,),
-            ).fetchone()
-            if not row:
-                raise KeyError(f"Unknown experiment run_id: {run_id}")
-            spent_units = usd_to_units(float(row["spent_usd"] or 0.0))
-            raw_budget = row["budget_usd"]
-            budget_usd = float(raw_budget) if raw_budget is not None else None
-            budget_units = usd_to_units(budget_usd) if budget_usd is not None else None
-            projected_units = spent_units + reserve_units
-            if budget_units is not None and projected_units > budget_units:
-                return (False, units_to_usd(spent_units), budget_usd)
-            self._conn.execute(
-                "UPDATE experiment_runs SET spent_usd = ?, updated_at = ? WHERE run_id = ?",
-                (units_to_usd(projected_units), now, run_id),
-            )
-            return (True, units_to_usd(projected_units), budget_usd)
-
     def get_authoritative_policy(self) -> Optional[Dict[str, Any]]:
         """Return authoritative policy metadata & body from SQLite (audit-backed).
 
@@ -1925,11 +1860,6 @@ class Ledger:
             "source": source,
             "error": None,
         }
-
-    def latest_authoritative_policy_version(self) -> Optional[str]:
-        """Return the latest committed active policy version from SQLite (audit-backed)."""
-        auth = self.get_authoritative_policy()
-        return auth.get("version") if auth else None
 
     def _refresh_experiment_run_status_locked(
         self,
