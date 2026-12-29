@@ -45,6 +45,8 @@ Do **not** promise or imply capabilities that this skill cannot perform in Zed:
 
 For fresh delegation, discover once per valid session inventory, compare role fit and pin the exact native ID. Use static `* 任务 · 模型` labels (batch: `* 01 任务 · 模型`, stable across retries). Show unique model names, provider on collision, `默认未确认` if unknown. Use plain Markdown blockquotes for CAR chat only, escaping the leading asterisk; no bold or code styling. Recap blockers first, verification in words, role and exact requested ID once; never shorten call IDs. On resume reuse the prior label identity, never pass `model` with `session_id`.
 
+Before broad exploration on non-Fast-Path work, the parent posts one `路由决策` notice (direct, planned delegation or blocked, with reason), even with zero children. Add a `主代理 · <name>` line only when the host explicitly supplies the active model name; never print a placeholder or discover models just for the notice.
+
 ## 5. Skill Installation Locations in Zed
 
 - **Global (available in all projects):** `~/.agents/skills/cost-aware-router/SKILL.md`

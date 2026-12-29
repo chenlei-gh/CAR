@@ -48,7 +48,18 @@ Execute directly, verify proportionally, and do not narrate routing decisions.
 
 A missing routing keyword is not a shortcut. For complex work, after initial scoping and before broad reads or implementation, state one choice: direct with a reason, delegate with roles and disjoint scopes, or blocked with the missing prerequisite. If scope is unclear, make one bounded batch of targeted checks, then decide. Independent lookups alone do not require delegation.
 
-After two exploration batches without new evidence, repeated unchanged reads, or a material scope change, stop scanning. Reuse evidence, identify the remaining question and change approach or ask. At handoff or compaction preserve and restore the path, permissions, requested IDs, session handles, scope owners, verification, pending steps and event IDs. Check outstanding work before reissuing calls; missing state is not approval.
+For non-Fast-Path work, the parent posts one visible chat notice at this checkpoint, even with zero subagents. Use the user's language and the Dispatch display style. Always include the route line; add a parent line only when the host explicitly names the active parent model:
+
+> \* 路由决策 · 单模型执行，两个修改涉及同一文件
+
+> \* 主代理 · <host-supplied name>
+>
+> \* 路由决策 · 委派执行，两个模块写入范围互不重叠
+
+Show the active model name only when explicitly supplied by the current host. Otherwise omit the parent line entirely; never print a placeholder such as 主模型未确认, and never infer the name from a configured default, available models, old threads or a child request. Do not query stores or discover models just for this notice. Announce planned delegation as planned, not started. Repeat only changed lines when model or strategy changes. Suppress notices for Fast Path, child agents and output-only contracts.
+
+- **Stall check:** Stop scanning after two batches without new evidence, unchanged rereads, a return to the same starting point, or independent modules identified without a plan. Name the unanswered question. If evidence suffices, take the next authorized action; otherwise choose a discriminating check, bounded delegation or a specific blocker. Do not repeat the same probe or force extra agents. Reassess material scope changes.
+- **Resume:** Preserve permissions, route, last visible notice, requested IDs, session handles, scopes, verified results, pending actions, stalled probes and event IDs. On confirmed compaction, resume from observable results and checkpoints, never private reasoning. Check only missing or stale facts and outstanding calls before retrying. Missing state is not approval. Once per recovery, state verified progress and the next action (e.g. “上下文已恢复 · 文档已提交，接着验证接口”). If incomplete, say what is missing instead. Do not invent totals or reset stalled probes.
 
 ## Execution Paths
 
@@ -129,7 +140,7 @@ When running inside Zed (see `references/zed-runtime.md` for details):
 
 ## Lightweight local feedback
 
-For complex delegated work with authorized local recording and an initialized CLI, the parent alone serially records one final observation per work item after verification. Skip fast paths, read-only/no-log requests and items already tracked by the full workflow. Never bypass strict budget gates. See `engine/README.md` for enums.
+For complex work — delegated or single-model — with authorized local recording and an initialized CLI, the parent alone serially records one final observation per work item after verification. Record the parent's own completed work as role `orchestrator` with its active model ID only if the host supplies it, otherwise `unknown`. Skip fast paths, read-only/no-log requests and items already tracked by the full workflow. Never bypass strict budget gates. See `engine/README.md` for enums.
 
 - Generate a fresh event ID per item with `python3 -c "import secrets;print(secrets.token_hex(16))"`; preserve it across retries. Use `car experience add --event-id HEX --task-class CLASS --role ROLE --model ID --verification RESULT` with the requested ID or `unknown` and `pass`, `partial`, `fail` or `unverified` based on checks, not self-report. Never log prompts, code, credentials or fees.
 - If unavailable, report skipped recording; do not initialize, fabricate success or retry conflicts with new IDs. `car experience summary` gives descriptive counts only, not verified capability rankings or billing.

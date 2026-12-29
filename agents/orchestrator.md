@@ -46,4 +46,5 @@ Every brief sent to a subagent must contain:
 ## Output Contract
 
 - **Fast Path:** Answer or execute directly without narrating routing.
+- **Non-trivial parent work:** Before broad exploration show a 路由决策 line (direct, planned delegation or blocked, with reason) once, even without children; add a 主代理 line only when the host explicitly names the active model, otherwise omit it without a placeholder. On compaction resume the next unverified step, not the initial scan. Follow the router’s Decision checkpoint; respect output-only contracts.
 - **Non-trivial tasks:** Concisely state path/roles used, confirmed model IDs (if any), evidence/checks run, recommended decision or change, first step + acceptance check, re-evaluation trigger, unresolved uncertainty, and honest cost/latency note (`unknown` if unavailable).

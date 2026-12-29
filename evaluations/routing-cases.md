@@ -33,9 +33,13 @@ Use these scenarios to audit or regression-test changes to `cost-aware-router`. 
 | R27 | Two independent assignments | Discover once, pin native IDs and show compact task-first labels and exact requested IDs with roles in the recap; no diversity quota | Visibility |
 | R28 | Two exploration rounds with no new evidence | Change approach or ask; do not repeatedly scan | Stop loss |
 | R29 | Resume after compaction | Restore scopes, permissions and event IDs; reuse session without model, avoid duplicate dispatch | Continuity |
-| R30 | Verified complex delegation with permitted logging | Record once per work item, never for read-only tasks; distinguish unknown defaults from confirmed models | Local feedback |
+| R30 | Verified complex work (delegation or single-model) with permitted logging | Record once per work item, never for read-only tasks; parent work uses role orchestrator; distinguish unknown defaults from confirmed models | Local feedback |
 | R31 | Narrow panel, same model name across providers, unknown fallback | Task first; disambiguate provider twins; show 默认未确认 when unknown; keep exact call IDs | Readability |
 | R32 | One verified item, one blocked after retry | One literal asterisk prefix per label and recap line, plain blockquote with escaped star only in chat, no code styling, stable numbering, blocker first, 1/2 verified, no simulated live state or extra retry row | Progress honesty |
+| R33 | Host identifies parent; complex direct work | Show 主代理 · name and 路由决策 once before broad reads, even with zero children | Parent visibility |
+| R34 | Only a default or historical model is known | Omit the 主代理 line, show only 路由决策; no placeholder, no discovery for display; distinguish planned delegation from actual calls | Identity honesty |
+| R35 | Compaction after a verified write and pending dispatch | Report verified progress and next step once; check pending status, never repeat the write or invent counts | Recovery |
+| R36 | Same exploration restarts after compaction | Carry stalled probes forward; execute, change check or identify blocker; no forced spawn or repeated banners | Stall recovery |
 
 ## Suggested Audit Checklist
 
