@@ -237,6 +237,45 @@ def validate_policy(policy: Dict[str, Any]) -> List[str]:
     pricing = policy.get("pricing")
     errors.extend(validate_pricing(pricing, require_configured=False))
 
+    if "model_tiers" in tunable:
+        errors.extend(validate_model_tiers(tunable["model_tiers"]))
+
+    return errors
+
+
+MODEL_TIER_NAMES = ("flagship", "balanced", "fast")
+
+
+def validate_model_tiers(model_tiers: Any) -> List[str]:
+    """Validate optional tunable.model_tiers capability-tier priors."""
+    errors: List[str] = []
+    if not isinstance(model_tiers, dict):
+        return ["tunable.model_tiers must be an object mapping tier names to model ID lists"]
+    unknown = sorted(set(model_tiers.keys()) - set(MODEL_TIER_NAMES))
+    if unknown:
+        errors.append(
+            f"tunable.model_tiers contains unknown tier(s): {', '.join(unknown)}; "
+            f"allowed: {', '.join(MODEL_TIER_NAMES)}"
+        )
+    seen: Dict[str, str] = {}
+    for tier in MODEL_TIER_NAMES:
+        if tier not in model_tiers:
+            continue
+        entries = model_tiers[tier]
+        if not isinstance(entries, list):
+            errors.append(f"tunable.model_tiers.{tier} must be a list of model ID strings")
+            continue
+        for idx, item in enumerate(entries):
+            if not isinstance(item, str) or not item.strip():
+                errors.append(f"tunable.model_tiers.{tier}[{idx}] must be a non-empty string")
+                continue
+            mid = item.strip()
+            if mid in seen:
+                errors.append(
+                    f"model '{mid}' appears in multiple tiers ({seen[mid]} and {tier})"
+                )
+            else:
+                seen[mid] = tier
     return errors
 
 

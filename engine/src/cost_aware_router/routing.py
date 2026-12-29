@@ -224,6 +224,7 @@ def route_task(
             task=task,
             policy=policy,
             rng_seed=rng_seed,
+            deliberation_level=delib.level,
         )
         if run_scheduler:
             groups = []
@@ -819,6 +820,60 @@ def plan_parallel_phase(
     return roles, plan, warnings
 
 
+_HIGH_CAPABILITY_EXECUTOR_CLASSES = ("complex_bugfix", "refactor_large", "high_impact_decision", "arch_decision")
+_DEFAULT_TIER_UNASSIGNED_RANK = 3
+
+
+def _build_tier_index(tunable: Dict[str, Any]) -> Tuple[Dict[str, str], bool]:
+    """Return ({model_id: tier_name}, has_any_configured_tier) from policy tunable.model_tiers."""
+    raw = tunable.get("model_tiers")
+    if not isinstance(raw, dict):
+        return {}, False
+    index: Dict[str, str] = {}
+    for tier in ("flagship", "balanced", "fast"):
+        entries = raw.get(tier)
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if isinstance(item, str) and item.strip():
+                index[item.strip()] = tier
+    return index, bool(index)
+
+
+def _is_core_deliberation_role(role: str, deliberation_level: str, task: TaskSpec) -> bool:
+    return role in VERIFICATION_ROLES and (
+        deliberation_level in ("D1", "D2", "D3")
+        or task.risk_level == "high"
+        or task.task_class in ("arch_decision", "high_impact_decision", "conflict_resolution")
+    )
+
+
+def _tier_preference_for_role(role: str, deliberation_level: str, task: TaskSpec) -> Tuple[str, ...]:
+    """Determine capability-tier preference order for a given role."""
+    if _is_core_deliberation_role(role, deliberation_level, task) or role in VERIFICATION_ROLES:
+        return ("flagship", "balanced", "fast")
+    if role == "researcher":
+        return ("fast", "balanced", "flagship")
+    if task.risk_level == "high" or not task.reversible or task.task_class in _HIGH_CAPABILITY_EXECUTOR_CLASSES:
+        return ("flagship", "balanced", "fast")
+    return ("balanced", "fast", "flagship")
+
+
+def _role_mode_weights(
+    role: str,
+    task: TaskSpec,
+    deliberation_level: str,
+    tunable: Dict[str, Any],
+) -> Dict[str, float]:
+    """Use quality-oriented weights for D2/D3 and verification roles under auto mode."""
+    all_weights = tunable.get("mode_weights", {})
+    if task.mode == "auto" and (
+        deliberation_level in ("D2", "D3") or role in VERIFICATION_ROLES
+    ):
+        return all_weights.get("quality", {"cost": 0.1, "latency": 0.05, "violation": 0.6})
+    return all_weights.get(task.mode, {"cost": 0.35, "latency": 0.15, "violation": 0.5})
+
+
 def _select_models_for_roles(
     roles: List[str],
     candidates: List[str],
@@ -826,14 +881,15 @@ def _select_models_for_roles(
     task: TaskSpec,
     policy: Dict[str, Any],
     rng_seed: Optional[int],
+    deliberation_level: str = "D0",
 ) -> Tuple[List[str], Dict[str, str], Dict[str, float], bool, List[str]]:
     tunable = policy.get("tunable", {})
     guardrails = policy.get("frozen_guardrails", {})
     system_mode = policy.get("system_mode", "observe")
-    mode_weights = tunable.get("mode_weights", {}).get(task.mode, {"cost": 0.35, "latency": 0.15, "violation": 0.5})
     exp_rate = float(tunable.get("exploration_rate", 0.05))
     forbid_unverified_high = bool(guardrails.get("forbid_unverified_model_exploration_on_high_risk", True))
     rng = random.Random(rng_seed)
+    tier_index, has_tiers = _build_tier_index(tunable)
 
     excluded: Dict[str, str] = {}
     warnings: List[str] = []
@@ -863,44 +919,76 @@ def _select_models_for_roles(
         else tunable.get("unknown_cost_penalty_usd", 0.25)
     )
     use_conservative = task.risk_level == "high" or not task.reversible
-    primary_role = roles[0] if roles else None
     hysteresis_margin = float(tunable.get("score_hysteresis_margin", 0.02))
 
-    # Score only models that actually have calibrated data; otherwise keep neutral prior.
-    # Tuple: (utility, model_id, status, ess, effective_cost)
-    scored: List[Tuple[float, str, str, float, float]] = []
+    # Pre-score candidates independently per role (capability threshold first, then cost/speed).
+    role_scores: Dict[str, List[Tuple[int, int, float, str, str, float, float, str]]] = {}
     any_calibrated = False
     unknown_cost_models: List[str] = []
-    for model_id in eligible:
-        prof = profiles.get(model_id)
-        if not prof or prof.get("calibration_status") in ("unknown", "insufficient_data"):
-            scored.append((0.5, model_id, "uncalibrated", 0.0, unknown_cost_fallback))
-            continue
-        any_calibrated = True
-        success = lookup_calibrated_score(
-            prof,
-            task_class=task.task_class,
-            role=primary_role,
-            conservative=use_conservative,
-        )
-        if success is None:
-            success = 0.5
-        violation = prof.get("protocol_violation_rate") or 0.0
-        raw_cost = prof.get("avg_cost_usd")
-        if raw_cost is None:
-            cost = unknown_cost_fallback
-            unknown_cost_models.append(model_id)
-        else:
-            cost = float(raw_cost)
-        latency_s = (prof.get("avg_latency_ms") or 0.0) / 1000.0
-        utility = (
-            success
-            - mode_weights.get("cost", 0.35) * cost
-            - mode_weights.get("violation", 0.5) * violation
-            - mode_weights.get("latency", 0.15) * (latency_s / 60.0)
-        )
-        ess = float(prof.get("effective_sample_size") or prof.get("verified_attribution_samples") or 0.0)
-        scored.append((utility, model_id, "calibrated", ess, cost))
+    seen_unknown_cost = set()
+
+    for slot_role in set(roles):
+        mode_weights = _role_mode_weights(slot_role, task, deliberation_level, tunable)
+        tier_order = _tier_preference_for_role(slot_role, deliberation_level, task)
+        tier_rank_map = {tier: idx for idx, tier in enumerate(tier_order)}
+        is_core = _is_core_deliberation_role(slot_role, deliberation_level, task)
+        scored_for_role: List[Tuple[int, int, float, str, str, float, float, str]] = []
+
+        for model_id in eligible:
+            tier_name = tier_index.get(model_id, "unassigned")
+            tier_rank = tier_rank_map.get(tier_name, _DEFAULT_TIER_UNASSIGNED_RANK) if has_tiers else 0
+            prof = profiles.get(model_id)
+            if not prof or prof.get("calibration_status") in ("unknown", "insufficient_data"):
+                scored_for_role.append((0, tier_rank, 0.5, model_id, "uncalibrated", 0.0, unknown_cost_fallback, tier_name))
+                continue
+            any_calibrated = True
+            success = lookup_calibrated_score(
+                prof,
+                task_class=task.task_class,
+                role=slot_role,
+                conservative=use_conservative,
+            )
+            if success is None:
+                success = 0.5
+            violation = prof.get("protocol_violation_rate") or 0.0
+            raw_cost = prof.get("avg_cost_usd")
+            if raw_cost is None:
+                cost = unknown_cost_fallback
+                if model_id not in seen_unknown_cost:
+                    seen_unknown_cost.add(model_id)
+                    unknown_cost_models.append(model_id)
+            else:
+                cost = float(raw_cost)
+            latency_s = (prof.get("avg_latency_ms") or 0.0) / 1000.0
+            utility = (
+                success
+                - mode_weights.get("cost", 0.35) * cost
+                - mode_weights.get("violation", 0.5) * violation
+                - mode_weights.get("latency", 0.15) * (latency_s / 60.0)
+            )
+            ess = float(prof.get("effective_sample_size") or prof.get("verified_attribution_samples") or 0.0)
+            # Only demote calibrated models below neutral prior when evidence shows poor reliability.
+            demoted = 1 if (is_core and success < 0.5) else 0
+            scored_for_role.append((demoted, tier_rank, utility, model_id, "calibrated", ess, cost, tier_name))
+
+        scored_for_role.sort(key=lambda item: (item[0], item[1], -item[2], item[3]))
+
+        # Hysteresis / stability tie-break within the same demotion and tier band.
+        if hysteresis_margin > 0 and len(scored_for_role) > 1:
+            for i in range(len(scored_for_role) - 1):
+                a = scored_for_role[i]
+                b = scored_for_role[i + 1]
+                if (
+                    a[0] == b[0]
+                    and a[1] == b[1]
+                    and a[4] == "calibrated"
+                    and b[4] == "calibrated"
+                    and abs(a[2] - b[2]) <= hysteresis_margin
+                ):
+                    if (b[5] > a[5] and b[6] <= a[6]) or (b[5] >= a[5] * 2.0 and b[6] <= a[6] * 1.1):
+                        scored_for_role[i], scored_for_role[i + 1] = b, a
+
+        role_scores[slot_role] = scored_for_role
 
     if unknown_cost_models:
         warnings.append(
@@ -908,28 +996,30 @@ def _select_models_for_roles(
             f"applied conservative fallback cost ${unknown_cost_fallback:.4f} instead of $0.0."
         )
 
+    has_core_slot = any(_is_core_deliberation_role(r, deliberation_level, task) for r in roles)
     if not any_calibrated:
-        warnings.append(
-            "Insufficient verified historical samples; selecting distinct families evenly without inventing rankings."
-        )
+        if has_tiers:
+            warnings.append(
+                "Insufficient verified historical samples; using configured tunable.model_tiers priors "
+                "(initial capability grouping, not validated rankings) with distinct families."
+            )
+        elif has_core_slot:
+            warnings.append(
+                "No tunable.model_tiers configured and insufficient verified historical samples; "
+                "current selection does NOT enforce a high-capability threshold for deliberation. "
+                "Configure tunable.model_tiers or pin complementary high-capability models explicitly."
+            )
+        else:
+            warnings.append(
+                "Insufficient verified historical samples; selecting distinct families evenly without inventing rankings."
+            )
 
-    scored.sort(key=lambda item: (-item[0], item[1]))
-
-    # Hysteresis / stability tie-break: when adjacent calibrated models are within
-    # hysteresis_margin, prefer the one with higher effective_sample_size (and lower cost).
-    if hysteresis_margin > 0 and len(scored) > 1:
-        for i in range(len(scored) - 1):
-            a = scored[i]
-            b = scored[i + 1]
-            if a[2] == "calibrated" and b[2] == "calibrated" and abs(a[0] - b[0]) <= hysteresis_margin:
-                if (b[3] > a[3] and b[4] <= a[4]) or (b[3] >= a[3] * 2.0 and b[4] <= a[4] * 1.1):
-                    scored[i], scored[i + 1] = b, a
-
-    # Conservative exploration only in adaptive mode on non-high-risk tasks.
+    # Conservative exploration only in adaptive mode on non-high-risk, non-D2/D3 tasks.
     is_exploration = False
     if (
         system_mode == "adaptive"
         and any_calibrated
+        and deliberation_level not in ("D2", "D3")
         and not (task.risk_level == "high" and forbid_unverified_high)
         and len(eligible) > len(roles)
         and rng.random() < exp_rate
@@ -938,32 +1028,65 @@ def _select_models_for_roles(
 
     selected: List[str] = []
     used_families = set()
-    need = len(roles)
+    used_models = set()
+    downgraded_core_notes: List[str] = []
+    uncalibrated_flagship_used = False
 
-    # First pass: pick distinct inferred families to reduce correlated priors.
-    pool = list(scored)
-    if is_exploration:
-        uncalibrated = [item for item in pool if item[2] == "uncalibrated"]
-        if uncalibrated:
-            pick = rng.choice(uncalibrated)
-            selected.append(pick[1])
-            used_families.add(infer_model_family(pick[1]))
-            pool = [item for item in pool if item[1] != pick[1]]
+    def _pick_for_slot(slot_role: str, prefer_exploration: bool) -> Optional[Tuple[str, str, str]]:
+        pool = [item for item in role_scores[slot_role] if item[3] not in used_models]
+        if not pool:
+            return None
+        if prefer_exploration:
+            uncalibrated = [item for item in pool if item[4] == "uncalibrated"]
+            if uncalibrated:
+                pick = rng.choice(uncalibrated)
+                return pick[3], pick[7], pick[4]
+        # First pass: prefer distinct inferred families to reduce correlated priors.
+        for item in pool:
+            if infer_model_family(item[3]) not in used_families:
+                return item[3], item[7], item[4]
+        # Second pass: allow overlapping family when distinct families are exhausted.
+        pick = pool[0]
+        return pick[3], pick[7], pick[4]
 
-    for _, model_id, _, _, _ in pool:
-        if len(selected) >= need:
+    for idx, slot_role in enumerate(roles):
+        chosen = _pick_for_slot(
+            slot_role, prefer_exploration=(is_exploration and idx == 0)
+        )
+        if chosen is None:
             break
-        fam = infer_model_family(model_id)
-        if fam not in used_families:
-            selected.append(model_id)
-            used_families.add(fam)
+        model_id, tier_name, cal_status = chosen
+        selected.append(model_id)
+        used_models.add(model_id)
+        used_families.add(infer_model_family(model_id))
 
-    # Second pass: fill remaining slots if fewer families than roles.
-    for _, model_id, _, _, _ in pool:
-        if len(selected) >= need:
-            break
-        if model_id not in selected:
-            selected.append(model_id)
+        if has_tiers and _is_core_deliberation_role(slot_role, deliberation_level, task):
+            if tier_name != "flagship":
+                excluded_flagships = [
+                    m for m, reason in excluded.items() if tier_index.get(m) == "flagship"
+                ]
+                extra_reason = (
+                    f" (excluded flagship: {', '.join(excluded_flagships)})"
+                    if excluded_flagships
+                    else ""
+                )
+                downgraded_core_notes.append(
+                    f"{slot_role} -> {model_id} (tier={tier_name}, required=flagship){extra_reason}"
+                )
+            elif cal_status == "uncalibrated":
+                uncalibrated_flagship_used = True
+
+    if downgraded_core_notes:
+        warnings.append(
+            "Deliberation capability threshold downgraded due to insufficient eligible flagship models: "
+            + "; ".join(downgraded_core_notes)
+            + "."
+        )
+    if uncalibrated_flagship_used and any_calibrated:
+        warnings.append(
+            "Flagship deliberation seat(s) selected via tunable.model_tiers prior without sufficient verified samples; "
+            "treat as initial prior until calibrated data accumulates."
+        )
 
     if len(used_families) < len(selected) and len(selected) > 1:
         warnings.append(
@@ -974,7 +1097,7 @@ def _select_models_for_roles(
     probs: Dict[str, float] = {}
     n_elig = len(eligible)
     for m in eligible:
-        if not any_calibrated:
+        if not any_calibrated and not has_tiers:
             probs[m] = round(1.0 / n_elig, 4)
         elif m in selected:
             probs[m] = round(max(0.05, (1.0 - exp_rate) / max(1, len(selected))), 4)

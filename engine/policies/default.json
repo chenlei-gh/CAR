@@ -56,6 +56,11 @@
     "evolution_budget_ratio": 0.1,
     "rollback_violation_count": 2,
     "rollback_cost_regression_ratio": 0.1,
+    "model_tiers": {
+      "flagship": [],
+      "balanced": [],
+      "fast": []
+    },
     "mode_weights": {
       "auto": { "cost": 0.35, "latency": 0.15, "violation": 0.5 },
       "economy": { "cost": 0.7, "latency": 0.1, "violation": 0.5 },
