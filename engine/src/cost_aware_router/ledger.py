@@ -9,12 +9,15 @@ Privacy defaults:
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -270,12 +273,30 @@ CREATE TABLE IF NOT EXISTS experiences (
     verification TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_experiences_model ON experiences(model_id);
 """
 
 EVENT_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 _MODEL_ID_SEPARATORS = frozenset("._:/-")
+EXPECTED_EXPERIENCES_COLUMNS = (
+    "event_id",
+    "task_class",
+    "role",
+    "model_id",
+    "verification",
+    "created_at",
+)
+LEGACY_EXPERIENCES_COLUMNS = (
+    "experience_key",
+    "task_class",
+    "role",
+    "model_id",
+    "verification",
+    "created_at",
+)
+
+
+class SchemaIncompatibleError(RuntimeError):
+    """Raised when an existing SQLite ledger schema is incompatible or requires migration."""
 
 
 def is_valid_experience_model_id(value: str) -> bool:
@@ -409,6 +430,7 @@ class Ledger:
 
     def __init__(self, db_path: Optional[Path] = None, *, read_only: bool = False) -> None:
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+        self._read_only = read_only
         if read_only:
             if not self.db_path.exists():
                 raise FileNotFoundError(f"Ledger database does not exist: {self.db_path}")
@@ -472,6 +494,14 @@ class Ledger:
 
     def init_schema(self) -> None:
         self._conn.executescript(SCHEMA_SQL)
+        exp_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(experiences);").fetchall()
+        }
+        if "model_id" in exp_cols:
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_experiences_model ON experiences(model_id);"
+            )
         current_ver = self._conn.execute("PRAGMA user_version;").fetchone()[0]
         if current_ver < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
@@ -492,6 +522,252 @@ class Ledger:
             return (status == "ok", str(status))
         except sqlite3.Error as exc:
             return (False, str(exc))
+
+    def inspect_schema_compatibility(self) -> Dict[str, Any]:
+        """Inspect SQLite schema compatibility without mutating the database."""
+        user_version = int(self._conn.execute("PRAGMA user_version;").fetchone()[0])
+        issues: List[str] = []
+        migrations_available: List[str] = []
+
+        if user_version > SCHEMA_VERSION:
+            issues.append(
+                f"Ledger user_version ({user_version}) is newer than supported schema version ({SCHEMA_VERSION})."
+            )
+
+        exp_exists = (
+            self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='experiences'"
+            ).fetchone()
+            is not None
+        )
+        exp_info: Dict[str, Any]
+        if not exp_exists:
+            exp_info = {
+                "exists": False,
+                "status": "absent",
+                "columns": [],
+                "primary_key": [],
+                "row_count": 0,
+            }
+        else:
+            cols_rows = self._conn.execute("PRAGMA table_info(experiences);").fetchall()
+            columns = [str(r["name"]) for r in cols_rows]
+            pk_cols = [
+                str(r["name"])
+                for r in sorted(
+                    (r for r in cols_rows if int(r["pk"]) > 0),
+                    key=lambda r: int(r["pk"]),
+                )
+            ]
+            row_count = int(
+                self._conn.execute("SELECT COUNT(*) AS cnt FROM experiences").fetchone()["cnt"]
+            )
+            col_set = set(columns)
+            if set(EXPECTED_EXPERIENCES_COLUMNS).issubset(col_set) and pk_cols == ["event_id"]:
+                exp_status = "compatible"
+            elif (
+                "event_id" not in col_set
+                and set(LEGACY_EXPERIENCES_COLUMNS).issubset(col_set)
+            ):
+                exp_status = "legacy_experience_key"
+                migrations_available.append("experiences_experience_key_to_event_id")
+                issues.append(
+                    "Table 'experiences' uses legacy primary key 'experience_key' instead of 'event_id'; "
+                    "run 'car migrate' to back up and upgrade the ledger."
+                )
+            else:
+                exp_status = "incompatible"
+                issues.append(
+                    f"Table 'experiences' has incompatible schema (columns={columns}, primary_key={pk_cols}); "
+                    f"expected columns {list(EXPECTED_EXPERIENCES_COLUMNS)} with primary key ['event_id']."
+                )
+            exp_info = {
+                "exists": True,
+                "status": exp_status,
+                "columns": columns,
+                "primary_key": pk_cols,
+                "row_count": row_count,
+            }
+
+        if user_version > SCHEMA_VERSION or exp_info["status"] == "incompatible":
+            schema_status = "incompatible"
+        elif migrations_available:
+            schema_status = "migration_required"
+        else:
+            schema_status = "compatible"
+
+        return {
+            "schema_compatible": schema_status == "compatible",
+            "schema_status": schema_status,
+            "user_version": user_version,
+            "expected_schema_version": SCHEMA_VERSION,
+            "issues": issues,
+            "migrations_available": migrations_available,
+            "tables": {
+                "experiences": exp_info,
+            },
+        }
+
+    def backup_to(self, backup_path: Path) -> Path:
+        """Create a standalone, consistent SQLite backup using the online backup API."""
+        target = Path(backup_path)
+        if target.exists():
+            raise FileExistsError(f"Backup path already exists: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        dst = sqlite3.connect(str(target), timeout=10.0)
+        try:
+            self._conn.backup(dst)
+            dst.execute("PRAGMA journal_mode = DELETE;")
+            dst.commit()
+            check_row = dst.execute("PRAGMA integrity_check;").fetchone()
+            if not check_row or check_row[0] != "ok":
+                raise SchemaIncompatibleError(
+                    f"Backup integrity check failed: {check_row[0] if check_row else 'unknown'}"
+                )
+        except Exception:
+            dst.close()
+            if target.exists():
+                target.unlink()
+            raise
+        else:
+            dst.close()
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+        return target
+
+    @staticmethod
+    def _legacy_experience_key_to_event_id(legacy_key: str) -> str:
+        if EVENT_ID_PATTERN.match(legacy_key):
+            return legacy_key
+        return hashlib.sha256(f"legacy_experience_key:{legacy_key}".encode("utf-8")).hexdigest()[:32]
+
+    def migrate_schema(
+        self,
+        backup_dir: Optional[Path] = None,
+        *,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Safely migrate known legacy ledger schemas with mandatory pre-migration backup."""
+        pre_info = self.inspect_schema_compatibility()
+        if pre_info["schema_status"] == "compatible":
+            return {
+                "status": "up_to_date",
+                "migrated": False,
+                "dry_run": dry_run,
+                "backup_path": None,
+                "migrations_applied": [],
+                "rows_migrated": 0,
+                "schema": pre_info,
+            }
+        if pre_info["schema_status"] == "incompatible":
+            raise SchemaIncompatibleError(
+                "; ".join(pre_info["issues"]) or "Ledger schema is incompatible and cannot be auto-migrated."
+            )
+        if dry_run:
+            return {
+                "status": "migration_required",
+                "migrated": False,
+                "dry_run": True,
+                "backup_path": None,
+                "planned_migrations": list(pre_info["migrations_available"]),
+                "schema": pre_info,
+            }
+        if self._read_only:
+            raise SchemaIncompatibleError("Cannot migrate a ledger opened in read-only mode.")
+        ok, detail = self.health_check()
+        if not ok:
+            raise SchemaIncompatibleError(
+                f"Refusing to migrate ledger that failed SQLite integrity_check: {detail}"
+            )
+
+        backup_path: Optional[Path] = None
+        if str(self.db_path) != ":memory:":
+            target_dir = Path(backup_dir) if backup_dir is not None else (self.db_path.parent / "backups")
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            backup_path = self.backup_to(
+                target_dir / f"{self.db_path.stem}_pre_migrate_{stamp}_{secrets.token_hex(4)}.sqlite3"
+            )
+
+        migrations_applied: List[str] = []
+        rows_migrated = 0
+        with self.transaction():
+            current = self.inspect_schema_compatibility()
+            if current["tables"]["experiences"]["status"] == "legacy_experience_key":
+                legacy_rows = self._conn.execute(
+                    """
+                    SELECT experience_key, task_class, role, model_id, verification, created_at
+                    FROM experiences
+                    ORDER BY created_at ASC, experience_key ASC
+                    """
+                ).fetchall()
+                self._conn.execute("DROP TABLE IF EXISTS experiences__migrating;")
+                self._conn.execute(
+                    """
+                    CREATE TABLE experiences__migrating (
+                        event_id TEXT PRIMARY KEY,
+                        task_class TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        model_id TEXT NOT NULL,
+                        verification TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+                    """
+                )
+                seen_ids: set = set()
+                for row in legacy_rows:
+                    event_id = self._legacy_experience_key_to_event_id(str(row["experience_key"]))
+                    if event_id in seen_ids:
+                        raise SchemaIncompatibleError(
+                            f"Migration aborted due to derived event_id collision for legacy key {row['experience_key']!r}."
+                        )
+                    seen_ids.add(event_id)
+                    self._conn.execute(
+                        """
+                        INSERT INTO experiences__migrating (
+                            event_id, task_class, role, model_id, verification, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            event_id,
+                            row["task_class"],
+                            row["role"],
+                            row["model_id"],
+                            row["verification"],
+                            row["created_at"],
+                        ),
+                    )
+                    rows_migrated += 1
+                self._conn.execute("DROP TABLE experiences;")
+                self._conn.execute("ALTER TABLE experiences__migrating RENAME TO experiences;")
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_experiences_model ON experiences(model_id);"
+                )
+                migrations_applied.append("experiences_experience_key_to_event_id")
+
+        post_ok, post_detail = self.health_check()
+        post_info = self.inspect_schema_compatibility()
+        if not post_ok or not post_info["schema_compatible"]:
+            raise SchemaIncompatibleError(
+                f"Post-migration verification failed (integrity={post_detail}, status={post_info['schema_status']})."
+            )
+        rollback_hint = (
+            f"Restore '{backup_path}' over '{self.db_path}' (removing any -wal/-shm sidecars while car is idle)."
+            if backup_path is not None
+            else None
+        )
+        return {
+            "status": "migrated",
+            "migrated": True,
+            "dry_run": False,
+            "backup_path": str(backup_path) if backup_path is not None else None,
+            "rollback_hint": rollback_hint,
+            "migrations_applied": migrations_applied,
+            "rows_migrated": rows_migrated,
+            "ledger_integrity_ok": post_ok,
+            "schema": post_info,
+        }
 
     def record_task(
         self,
@@ -2372,6 +2648,16 @@ class Ledger:
             )
         now = utc_now_iso()
         with self.transaction():
+            exp_status = self.inspect_schema_compatibility()["tables"]["experiences"]["status"]
+            if exp_status == "legacy_experience_key":
+                raise SchemaIncompatibleError(
+                    "Table 'experiences' uses legacy primary key 'experience_key' instead of 'event_id'; "
+                    "run 'car migrate' to back up and upgrade the ledger."
+                )
+            if exp_status != "compatible":
+                raise SchemaIncompatibleError(
+                    f"Table 'experiences' is incompatible (status={exp_status}); cannot record experience."
+                )
             existing = self._conn.execute(
                 "SELECT task_class, role, model_id, verification FROM experiences WHERE event_id = ?",
                 (event_id,),

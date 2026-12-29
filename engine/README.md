@@ -27,12 +27,12 @@
 | `evaluation.py` | 核心指标计算（含验证覆盖率、辩论净增益、估/实费用占比、P95/CVaR95 尾成本与延迟）、`A`–`F` 对照组比较、策略版本过滤 |
 | `evolution.py` | 离线失败诊断、回归候选用例生成、候选策略提议、fail-closed 红线与留出集门禁（强制版本绑定、缺失/非有限指标拦截、未知成本上限、改善死区、非劣效统计）、事务内串行化冷却期晋升、损坏 `active.json` 拒止、跨存储异常回滚与一键回滚 |
 | `experiments.py` | 零付费离线历史回放（`run_offline_replay`）、6 项确定性本地故障注入套件（`run_fault_injection_suite`）、SQLite 持久化可恢复 A–F 批量对照实验运行器（`ExperimentRunner`，含 `needs_reconciliation` 布尔信号、全量成本/超支/未对账预留统计与配对 McNemar 比较） |
-| `recovery.py` | 幂等执行键（兼容历史格式并按 `attempt` 隔离重试）、非模型错误分类、账本健康检查、未完成任务与悬空预留审计 |
-| `cli.py` | 统一 JSON 输出命令行入口（含严格布尔解析与拒止退出码 `2`；`experience add/summary` 轻量经验记录与四维聚合统计） |
+| `recovery.py` | 幂等执行键（兼容历史格式并按 `attempt` 隔离重试）、非模型错误分类、账本健康与表结构兼容性检查、未完成任务与悬空预留审计 |
+| `cli.py` | 统一 JSON 输出命令行入口（含严格布尔解析与拒止退出码 `2`；`migrate` 自动备份与原子迁移、`experience add/summary` 轻量经验记录与四维聚合统计） |
 
 ## 关键安全与可靠性契约
 
-- **轻量经验记录（无预算/训练副作用）**：`experience add --event-id <32 位小写十六进制>` 为必填，每个独立工作项生成一个随机 ID（如 `python3 -c "import secrets;print(secrets.token_hex(16))"`），重试时复用同一 ID；**不按维度去重**，相同维度的不同事件会各自累计。同 ID 重试且四维度（任务类别、角色、请求模型 ID 或 `unknown`、验证结果）完全一致时幂等返回 `inserted: false`（退出码 0）；同 ID 但任一维度不同则拒止（退出码 2）。不接受任何自由文本（无 `--notes`/`--summary`），不推测费用。模型 ID 允许 Unicode 字母数字加 `._:/-` 分隔符（如 `非线/minimax-m4`），禁止任何空白字符，首字符须为字母数字，最长 128；其余三个维度为严格枚举。**未初始化库拒绝写入**：`add` 要求账本已存在且权威策略健康，否则返回 `LedgerNotInitialized`（退出码 2）且不创建任何文件；`summary` 在无账本时返回空计数，同样不创建文件。数据写入独立 `experiences` 表，不写 `tasks`/`calls`/`outcomes`/`attributions`/`budget_reservations`，也不产生审计事件，因此不影响预算快照、能力画像、评估指标与 `recover` 审计结果。表通过 `CREATE TABLE IF NOT EXISTS` 幂等创建，已初始化的旧版账本（无此表）以可写方式打开时自动补建，无需手工迁移，`SCHEMA_VERSION` 不变。`experience summary` 按 `by_model`/`by_task_class`/`by_role`/`by_verification` 四个维度返回计数，`by_assignment` 给出四者联合分组；查询只读，不补建表。
+- **轻量经验记录（无预算/训练副作用）**：`experience add --event-id <32 位小写十六进制>` 为必填，每个独立工作项生成一个随机 ID（如 `python3 -c "import secrets;print(secrets.token_hex(16))"`），重试时复用同一 ID；**不按维度去重**，相同维度的不同事件会各自累计。同 ID 重试且四维度（任务类别、角色、请求模型 ID 或 `unknown`、验证结果）完全一致时幂等返回 `inserted: false`（退出码 0）；同 ID 但任一维度不同则拒止（退出码 2）。不接受任何自由文本（无 `--notes`/`--summary`），不推测费用。模型 ID 允许 Unicode 字母数字加 `._:/-` 分隔符（如 `非线/minimax-m4`），禁止任何空白字符，首字符须为字母数字，最长 128；其余三个维度为严格枚举。**未初始化库拒绝写入**：`add` 要求账本已存在且权威策略健康，否则返回 `LedgerNotInitialized`（退出码 2）且不创建任何文件；`summary` 在无账本时返回空计数，同样不创建文件。数据写入独立 `experiences` 表，不写 `tasks`/`calls`/`outcomes`/`attributions`/`budget_reservations`，也不产生审计事件，因此不影响预算快照、能力画像、评估指标与 `recover` 审计结果。表通过 `CREATE TABLE IF NOT EXISTS` 幂等创建，已初始化的旧版账本（无此表）以可写方式打开时自动补建；若已存在早期以 `experience_key` 为主键的旧 `experiences` 表，`recover` 会标记 `schema_status: "migration_required"` 与 `recovery_required: true`，`experience add` 拒止并返回 `SchemaIncompatibleError`（退出码 2），运行 `car migrate` 会先用 SQLite 在线备份 API 生成 `DELETE` 日志模式的自包含备份（默认 `<data-dir>/backups/`，支持 `--dry-run` 与 `--backup-dir`），再在 `BEGIN IMMEDIATE` 事务内原子重建表并保留既有记录。`experience summary` 按 `by_model`/`by_task_class`/`by_role`/`by_verification` 四个维度返回计数，`by_assignment` 给出四者联合分组；查询只读，不补建表。
 
 - **严格预检拒止**：`strict` 模式下若存在必需角色但无可用模型、选中模型数少于必需角色数、计划调用超预算或定价缺失，`route` 返回 `execution_path: "blocked"`、`execution_allowed: false`、`selected_models: []`、`proposed_models: [...]`，CLI 退出码为 `2`。
 - **主动并行阶段规划（`plan_parallel_phase`，仅经 `tunable` 开关，安全门禁固化在代码中）**：当 `independent_subtasks >= 2` 且 `tunable.parallel_phase_planning_enabled=true` 时，`route` 主动把工作项扇出为并行 worker 阶段，并在 `RoutingDecision.phase_plan`（CLI `route`/`shadow` JSON 同名字段）中给出结构化计划：
@@ -146,6 +146,9 @@ PYTHONPATH=src python3 -m cost_aware_router.cli capabilities
 PYTHONPATH=src python3 -m cost_aware_router.cli evaluate --mode experiments
 PYTHONPATH=src python3 -m cost_aware_router.cli diagnose
 PYTHONPATH=src python3 -m cost_aware_router.cli recover
+# 检查或执行旧账本迁移（先自动备份再原子升级）
+PYTHONPATH=src python3 -m cost_aware_router.cli migrate --dry-run
+PYTHONPATH=src python3 -m cost_aware_router.cli migrate
 
 # 轻量经验记录：--event-id 为必填 32 位小写十六进制随机 ID，每个工作项一个、重试复用；无自由文本、无费用推测
 # 生成 ID：python3 -c "import secrets;print(secrets.token_hex(16))"

@@ -53,7 +53,7 @@ from .experiments import (
     run_fault_injection_suite,
     run_offline_replay,
 )
-from .ledger import DEFAULT_DATA_DIR, Ledger
+from .ledger import DEFAULT_DATA_DIR, Ledger, SchemaIncompatibleError
 from .models import AGENT_ROLES, EvidenceItem, OUTCOME_STATUSES, TASK_CLASSES, TaskSpec
 from .policy import (
     PolicyError,
@@ -455,6 +455,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_recov.add_argument("--error-kind", default=None)
     p_recov.add_argument("--budget-mode", default="controlled")
 
+    p_migrate = sub.add_parser(
+        "migrate",
+        help="Back up and migrate known legacy ledger schemas atomically.",
+    )
+    p_migrate.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Inspect schema and report planned migrations without writing files or backups.",
+    )
+    p_migrate.add_argument(
+        "--backup-dir",
+        default=None,
+        help="Directory for pre-migration SQLite backups (default: <data-dir>/backups).",
+    )
+
     p_experience = sub.add_parser(
         "experience",
         help="Record or summarize lightweight experience observations keyed by event-id (no budget impact).",
@@ -525,10 +540,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         authoritative_version: Optional[str] = None
         authoritative_policy: Optional[Dict[str, Any]] = None
         authoritative_error: Optional[str] = None
-        if args.command != "recover" and paths["db"].exists():
+        exp_schema_info: Optional[Dict[str, Any]] = None
+        if args.command not in ("recover", "migrate") and paths["db"].exists():
             try:
                 with Ledger(paths["db"], read_only=args.command == "experience") as auth_ledger:
                     auth = auth_ledger.get_authoritative_policy()
+                    if args.command == "experience" and args.experience_cmd == "add":
+                        exp_schema_info = auth_ledger.inspect_schema_compatibility()
                 if auth is not None:
                     authoritative_version = auth.get("version")
                     authoritative_policy = auth.get("policy")
@@ -551,10 +569,96 @@ def main(argv: Optional[List[str]] = None) -> int:
             with Ledger(paths["db"], read_only=True) as ledger:
                 return _emit(ledger.summarize_experiences())
 
-        recovery_commands = {"recover", "export-audit", "init", "fault-test"}
+        recovery_commands = {"recover", "migrate", "export-audit", "init", "fault-test"}
         if authoritative_error:
             if args.command not in recovery_commands:
                 return _emit({"error": "PolicyError", "detail": authoritative_error}, 2)
+
+        if args.command == "migrate":
+            if not paths["db"].exists():
+                return _emit(
+                    {
+                        "error": "LedgerNotInitialized",
+                        "message": "Ledger is not initialized; run 'car init' before migrating.",
+                        "data_dir": str(paths["root"]),
+                        "db_path": str(paths["db"]),
+                        "ledger_exists": False,
+                    },
+                    2,
+                )
+            with Ledger(paths["db"], read_only=True) as ro_ledger:
+                pre_schema = ro_ledger.inspect_schema_compatibility()
+            if args.dry_run:
+                if pre_schema["schema_status"] == "compatible":
+                    return _emit(
+                        {
+                            "status": "up_to_date",
+                            "migrated": False,
+                            "dry_run": True,
+                            "backup_path": None,
+                            "planned_migrations": [],
+                            "data_dir": str(paths["root"]),
+                            "db_path": str(paths["db"]),
+                            "schema": pre_schema,
+                        }
+                    )
+                if pre_schema["schema_status"] == "incompatible":
+                    return _emit(
+                        {
+                            "error": "SchemaIncompatibleError",
+                            "message": "; ".join(pre_schema["issues"])
+                            or "Ledger schema is incompatible and cannot be auto-migrated.",
+                            "dry_run": True,
+                            "data_dir": str(paths["root"]),
+                            "db_path": str(paths["db"]),
+                            "schema": pre_schema,
+                        },
+                        2,
+                    )
+                return _emit(
+                    {
+                        "status": "migration_required",
+                        "migrated": False,
+                        "dry_run": True,
+                        "backup_path": None,
+                        "planned_migrations": list(pre_schema["migrations_available"]),
+                        "data_dir": str(paths["root"]),
+                        "db_path": str(paths["db"]),
+                        "schema": pre_schema,
+                    }
+                )
+            if pre_schema["schema_status"] == "compatible":
+                return _emit(
+                    {
+                        "status": "up_to_date",
+                        "migrated": False,
+                        "dry_run": False,
+                        "backup_path": None,
+                        "migrations_applied": [],
+                        "rows_migrated": 0,
+                        "data_dir": str(paths["root"]),
+                        "db_path": str(paths["db"]),
+                        "schema": pre_schema,
+                    }
+                )
+            if pre_schema["schema_status"] == "incompatible":
+                return _emit(
+                    {
+                        "error": "SchemaIncompatibleError",
+                        "message": "; ".join(pre_schema["issues"])
+                        or "Ledger schema is incompatible and cannot be auto-migrated.",
+                        "data_dir": str(paths["root"]),
+                        "db_path": str(paths["db"]),
+                        "schema": pre_schema,
+                    },
+                    2,
+                )
+            backup_dir = Path(args.backup_dir) if args.backup_dir else None
+            with Ledger(paths["db"]) as mig_ledger:
+                result = mig_ledger.migrate_schema(backup_dir=backup_dir, dry_run=False)
+            result["data_dir"] = str(paths["root"])
+            result["db_path"] = str(paths["db"])
+            return _emit(result)
 
         if args.command == "recover":
             if not paths["db"].exists():
@@ -685,6 +789,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "ledger_exists": paths["db"].exists(),
             }
             return _emit(out, 2)
+        if (
+            args.command == "experience"
+            and args.experience_cmd == "add"
+            and exp_schema_info is not None
+            and not exp_schema_info["schema_compatible"]
+        ):
+            return _emit(
+                {
+                    "error": "SchemaIncompatibleError",
+                    "message": "; ".join(exp_schema_info["issues"])
+                    or "Ledger experiences table schema is incompatible; run 'car migrate'.",
+                    "remediation": "Run 'car migrate' to back up and upgrade the ledger schema.",
+                    "db_path": str(paths["db"]),
+                    "schema": exp_schema_info,
+                },
+                2,
+            )
 
         with Ledger(paths["db"]) as ledger:
             if args.command == "route":
@@ -1199,6 +1320,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
 
         return _emit({"error": "Unhandled command"}, 1)
+    except SchemaIncompatibleError as exc:
+        return _emit(
+            {
+                "error": "SchemaIncompatibleError",
+                "message": str(exc),
+                "remediation": "Run 'car migrate' to back up and upgrade the ledger schema.",
+            },
+            2,
+        )
     except ProtocolError as exc:
         return _emit({"error": "ProtocolError", "message": str(exc)}, 2)
     except Exception as exc:

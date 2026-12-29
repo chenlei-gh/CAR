@@ -3,12 +3,14 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import shutil
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
 from cost_aware_router.cli import main as cli_main
-from cost_aware_router.ledger import Ledger
+from cost_aware_router.ledger import Ledger, SchemaIncompatibleError
 
 EV_A = "0123456789abcdef0123456789abcdef"
 EV_B = "ffffffffffffffffffffffffffffffff"
@@ -47,6 +49,44 @@ def _init(tmp: str) -> Path:
         code = cli_main(["--data-dir", tmp, "init"])
     assert code == 0, buf.getvalue()
     return Path(json.loads(buf.getvalue())["db_path"])
+
+
+def _run_cli(*argv: str) -> tuple:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = cli_main(list(argv))
+    return code, json.loads(buf.getvalue())
+
+
+def _install_legacy_experiences_table(db: Path, rows: tuple = ()) -> None:
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute("DROP TABLE IF EXISTS experiences")
+        conn.execute("DROP INDEX IF EXISTS idx_experiences_model")
+        conn.execute(
+            """
+            CREATE TABLE experiences (
+                experience_key TEXT PRIMARY KEY,
+                task_class TEXT NOT NULL,
+                role TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                verification TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        for row in rows:
+            conn.execute(
+                """
+                INSERT INTO experiences (
+                    experience_key, task_class, role, model_id, verification, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                row,
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 class TestExperience(unittest.TestCase):
@@ -245,6 +285,124 @@ class TestExperience(unittest.TestCase):
                 self.assertEqual(len(ledger.list_audit_events(1000)), audit_before)
                 ok, _ = ledger.health_check()
                 self.assertTrue(ok)
+
+    def test_recover_detects_legacy_experience_key_schema_read_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _init(tmp)
+            _install_legacy_experiences_table(db)
+            code, report = _run_cli("--data-dir", tmp, "recover")
+            self.assertEqual(code, 0)
+            self.assertTrue(report["ledger_integrity_ok"])
+            self.assertFalse(report["schema_compatible"])
+            self.assertEqual(report["schema_status"], "migration_required")
+            self.assertTrue(report["recovery_required"])
+            self.assertEqual(
+                report["migrations_available"],
+                ["experiences_experience_key_to_event_id"],
+            )
+            self.assertTrue(any("car migrate" in r for r in report["recommendations"]))
+
+            # experience add must fail closed with SchemaIncompatibleError, not OperationalError
+            add_code, add_out = _add(tmp, EV_A)
+            self.assertEqual(add_code, 2)
+            self.assertEqual(add_out["error"], "SchemaIncompatibleError")
+            self.assertIn("car migrate", add_out["remediation"])
+
+            # experience summary remains read-only and functional on legacy schema
+            sum_code, sum_out = _summary(tmp)
+            self.assertEqual(sum_code, 0)
+            self.assertEqual(sum_out["total"], 0)
+
+    def test_migrate_dry_run_and_atomic_backup_migration_with_rows_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _init(tmp)
+            legacy_rows = (
+                (EV_A, "refactor_large", "executor", "nonelinear/glm-5.4", "pass", "2026-01-01T00:00:00+00:00"),
+                ("legacy-key-1", "research", "researcher", "非线/minimax-m4", "partial", "2026-01-02T00:00:00+00:00"),
+            )
+            _install_legacy_experiences_table(db, rows=legacy_rows)
+
+            # Dry run reports plan without creating backups or mutating schema
+            dry_code, dry_out = _run_cli("--data-dir", tmp, "migrate", "--dry-run")
+            self.assertEqual(dry_code, 0)
+            self.assertEqual(dry_out["status"], "migration_required")
+            self.assertFalse(dry_out["migrated"])
+            self.assertIsNone(dry_out["backup_path"])
+            self.assertFalse((Path(tmp) / "backups").exists())
+
+            # Real migration backs up and upgrades atomically
+            mig_code, mig_out = _run_cli("--data-dir", tmp, "migrate")
+            self.assertEqual(mig_code, 0)
+            self.assertEqual(mig_out["status"], "migrated")
+            self.assertTrue(mig_out["migrated"])
+            self.assertEqual(mig_out["rows_migrated"], 2)
+            self.assertEqual(mig_out["migrations_applied"], ["experiences_experience_key_to_event_id"])
+            backup_path = Path(mig_out["backup_path"])
+            self.assertTrue(backup_path.exists())
+
+            # Recover is now clean and schema-compatible
+            rec_code, rec_out = _run_cli("--data-dir", tmp, "recover")
+            self.assertEqual(rec_code, 0)
+            self.assertTrue(rec_out["schema_compatible"])
+            self.assertEqual(rec_out["schema_status"], "compatible")
+            self.assertFalse(rec_out["recovery_required"])
+
+            # Migrated rows preserved; existing hex key kept; new writes succeed
+            self.assertEqual(_summary(tmp)[1]["total"], 2)
+            self.assertEqual(_add(tmp, EV_A, task_class="refactor_large", role="executor", model="nonelinear/glm-5.4", verification="pass")[1]["inserted"], False)
+            self.assertEqual(_add(tmp, EV_B, task_class="parallel_modules", role="orchestrator", model="gemini-4-neon", verification="pass")[0], 0)
+            self.assertEqual(_summary(tmp)[1]["total"], 3)
+
+            # Re-running migrate is idempotent and creates no extra backup
+            backups_before = sorted((Path(tmp) / "backups").iterdir())
+            again_code, again_out = _run_cli("--data-dir", tmp, "migrate")
+            self.assertEqual(again_code, 0)
+            self.assertEqual(again_out["status"], "up_to_date")
+            self.assertFalse(again_out["migrated"])
+            self.assertIsNone(again_out["backup_path"])
+            self.assertEqual(sorted((Path(tmp) / "backups").iterdir()), backups_before)
+
+            # Rollback verification: restoring backup brings back exact pre-migration schema and rows
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(str(db) + suffix)
+                if sidecar.exists():
+                    sidecar.unlink()
+            shutil.copyfile(backup_path, db)
+            rb_code, rb_rec = _run_cli("--data-dir", tmp, "recover")
+            self.assertEqual(rb_code, 0)
+            self.assertEqual(rb_rec["schema_status"], "migration_required")
+            self.assertEqual(_summary(tmp)[1]["total"], 2)
+
+    def test_migrate_uninitialized_and_incompatible_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out = _run_cli("--data-dir", tmp, "migrate")
+            self.assertEqual(code, 2)
+            self.assertEqual(out["error"], "LedgerNotInitialized")
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _init(tmp)
+            conn = sqlite3.connect(str(db))
+            try:
+                conn.execute("DROP TABLE experiences")
+                conn.execute("CREATE TABLE experiences (weird_id TEXT PRIMARY KEY)")
+                conn.commit()
+            finally:
+                conn.close()
+
+            rec_code, rec_out = _run_cli("--data-dir", tmp, "recover")
+            self.assertEqual(rec_code, 0)
+            self.assertEqual(rec_out["schema_status"], "incompatible")
+            self.assertTrue(rec_out["recovery_required"])
+
+            mig_code, mig_out = _run_cli("--data-dir", tmp, "migrate")
+            self.assertEqual(mig_code, 2)
+            self.assertEqual(mig_out["error"], "SchemaIncompatibleError")
+            self.assertFalse((Path(tmp) / "backups").exists())
+
+            with Ledger(db) as ledger:
+                with self.assertRaises(SchemaIncompatibleError):
+                    ledger.record_experience(EV_A, "simple_edit", "executor", "model-a", "pass")
 
 
 if __name__ == "__main__":

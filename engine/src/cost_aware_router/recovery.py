@@ -149,12 +149,16 @@ def _inspect_snapshot(
     ledger: Ledger, active_policy_path: Optional[Path], snapshots_dir: Optional[Path]
 ) -> Dict[str, Any]:
     ok, integrity = ledger.health_check()
+    schema_info = ledger.inspect_schema_compatibility()
     incomplete = ledger.list_incomplete_tasks()
     held = ledger.list_held_reservations()
 
     recommendations: List[str] = []
     if not ok:
         recommendations.append("SQLite integrity check failed; pause new paid calls and restore backup.")
+    if not schema_info["schema_compatible"]:
+        for issue in schema_info["issues"]:
+            recommendations.append(issue)
 
     authoritative_policy_status = "not_checked"
     active_copy_status = "not_checked"
@@ -283,6 +287,7 @@ def _inspect_snapshot(
 
     recovery_required = (
         (not ok)
+        or (not schema_info["schema_compatible"])
         or authoritative_policy_status == "corrupted"
         or active_copy_status == "corrupted"
         or policy_consistency in ("divergent", "copy_corrupted", "authoritative_corrupted")
@@ -294,6 +299,10 @@ def _inspect_snapshot(
     return {
         "ledger_integrity_ok": ok,
         "ledger_integrity_detail": integrity,
+        "schema_compatible": schema_info["schema_compatible"],
+        "schema_status": schema_info["schema_status"],
+        "schema_issues": schema_info["issues"],
+        "migrations_available": schema_info["migrations_available"],
         "policy_status": policy_status,
         "authoritative_policy_status": authoritative_policy_status,
         "authoritative_policy_error": authoritative_policy_error,
