@@ -288,6 +288,19 @@ class TestModelTiersRouting(unittest.TestCase):
             init_code, _ = _run_cli("--data-dir", tmp, "init")
             self.assertEqual(init_code, 0)
 
+            # Seed an audit-backed policy_pricing_updated event first (mirrors prod state)
+            # so regressions in Ledger.get_authoritative_policy() event filtering are caught.
+            pricing_code, pricing_res = _run_cli(
+                "--data-dir", tmp,
+                "policy", "set-pricing",
+                "--version", "v1-pricing",
+                "--pricing", json.dumps({
+                    "version": "p-test",
+                    "models": {"prov/gpt-flagship": {"input_per_1m_usd": 1.0, "output_per_1m_usd": 2.0}},
+                }),
+            )
+            self.assertEqual(pricing_code, 0, pricing_res)
+
             db_path = Path(tmp) / "ledger.sqlite3"
             with Ledger(db_path) as ledger:
                 before = ledger.get_authoritative_policy()["policy"]
@@ -358,6 +371,11 @@ class TestModelTiersRouting(unittest.TestCase):
             )
             self.assertIn("policy_model_tiers_updated", audit_events)
             self.assertNotIn("active_policy_drift_overwritten", audit_events)
+
+            rec_after_code, rec_after = _run_cli("--data-dir", tmp, "recover")
+            self.assertEqual(rec_after_code, 0, rec_after)
+            self.assertEqual(rec_after["policy_consistency"], "consistent")
+            self.assertEqual(rec_after["active_policy_version"], "v2-tiers")
 
             # Rollback restores previous active policy cleanly.
             rb_code, rb = _run_cli(
