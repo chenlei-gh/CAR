@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import copy
+import io
+import json
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 SRC_DIR = Path(__file__).resolve().parents[2] / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from cost_aware_router.cli import main as cli_main
+from cost_aware_router.ledger import Ledger
 from cost_aware_router.models import TaskSpec
 from cost_aware_router.policy import (
     build_candidate_policy,
@@ -19,6 +25,14 @@ from cost_aware_router.policy import (
     validate_policy,
 )
 from cost_aware_router.routing import _role_mode_weights, route_task
+
+
+def _run_cli(*argv: str) -> tuple[int, dict]:
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        code = cli_main(list(argv))
+    raw = buf.getvalue().strip()
+    return code, (json.loads(raw) if raw else {})
 
 
 class TestModelTiersRouting(unittest.TestCase):
@@ -253,6 +267,112 @@ class TestModelTiersRouting(unittest.TestCase):
         dec = route_task(task, pol, available_models=list(profiles.keys()), capability_profiles=profiles)
         self.assertEqual(dec.roles, ["reviewer", "critic"])
         self.assertEqual(dec.selected_models, ["prov/gpt-a", "prov/claude-b"])
+
+    def test_policy_set_tiers_updates_only_tiers_and_supports_rollback(self) -> None:
+        tiers = {
+            "flagship": ["prov/gpt-flagship", " prov/claude-flagship "],
+            "balanced": ["prov/glm-balanced"],
+            "fast": ["prov/deepseek-fast"],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            # Uninitialized ledger must be rejected with exit 2 and must not bootstrap DB.
+            code, err = _run_cli(
+                "--data-dir", tmp,
+                "policy", "set-tiers",
+                "--version", "v2-uninit",
+                "--tiers", json.dumps(tiers),
+            )
+            self.assertEqual(code, 2, err)
+            self.assertFalse((Path(tmp) / "ledger.sqlite3").exists())
+
+            init_code, _ = _run_cli("--data-dir", tmp, "init")
+            self.assertEqual(init_code, 0)
+
+            db_path = Path(tmp) / "ledger.sqlite3"
+            with Ledger(db_path) as ledger:
+                before = ledger.get_authoritative_policy()["policy"]
+                before_version = before["version"]
+
+            # Invalid tiers payloads must be rejected without mutating active policy.
+            for bad_payload in (
+                {"ultra": ["m1"]},
+                {"flagship": ["m1"], "fast": ["m1"]},
+                {"flagship": [""]},
+                ["not-a-dict"],
+            ):
+                bad_code, _ = _run_cli(
+                    "--data-dir", tmp,
+                    "policy", "set-tiers",
+                    "--version", "v2-bad",
+                    "--tiers", json.dumps(bad_payload),
+                )
+                self.assertNotEqual(bad_code, 0, bad_payload)
+
+            # Path-traversal version must be rejected.
+            trav_code, _ = _run_cli(
+                "--data-dir", tmp,
+                "policy", "set-tiers",
+                "--version", "../escape",
+                "--tiers", json.dumps(tiers),
+            )
+            self.assertNotEqual(trav_code, 0)
+
+            # Valid update creates active policy preserving guardrails, pricing, system_mode, and other tunable keys.
+            ok_code, res = _run_cli(
+                "--data-dir", tmp,
+                "policy", "set-tiers",
+                "--version", "v2-tiers",
+                "--tiers", json.dumps(tiers),
+                "--description", "set v0 model tiers",
+            )
+            self.assertEqual(ok_code, 0, res)
+            self.assertEqual(res["status"], "active")
+            self.assertEqual(res["version"], "v2-tiers")
+            self.assertEqual(res["parent_version"], before_version)
+            self.assertEqual(res["tier_counts"], {"flagship": 2, "balanced": 1, "fast": 1})
+
+            # Duplicate version must be rejected.
+            dup_code, _ = _run_cli(
+                "--data-dir", tmp,
+                "policy", "set-tiers",
+                "--version", "v2-tiers",
+                "--tiers", json.dumps(tiers),
+            )
+            self.assertNotEqual(dup_code, 0)
+
+            with Ledger(db_path) as ledger:
+                after = ledger.get_authoritative_policy()["policy"]
+                prev_row = ledger.get_policy_version(before_version)
+                audit_events = [a["event_type"] for a in ledger.list_audit_events(limit=20)]
+
+            self.assertEqual(prev_row["status"], "superseded")
+            self.assertEqual(after["frozen_guardrails"], before["frozen_guardrails"])
+            self.assertEqual(after["pricing"], before["pricing"])
+            self.assertEqual(after["system_mode"], before["system_mode"])
+            for k, v in before["tunable"].items():
+                if k != "model_tiers":
+                    self.assertEqual(after["tunable"][k], v)
+            self.assertEqual(
+                after["tunable"]["model_tiers"]["flagship"],
+                ["prov/gpt-flagship", "prov/claude-flagship"],
+            )
+            self.assertIn("policy_model_tiers_updated", audit_events)
+            self.assertNotIn("active_policy_drift_overwritten", audit_events)
+
+            # Rollback restores previous active policy cleanly.
+            rb_code, rb = _run_cli(
+                "--data-dir", tmp,
+                "policy", "rollback",
+                "--to-version", before_version,
+                "--reason", "test rollback",
+            )
+            self.assertEqual(rb_code, 0, rb)
+            self.assertEqual(rb["active_version"], before_version)
+
+            rec_code, rec = _run_cli("--data-dir", tmp, "recover")
+            self.assertEqual(rec_code, 0, rec)
+            self.assertEqual(rec["policy_consistency"], "consistent")
+            self.assertEqual(rec["active_policy_version"], before_version)
 
 
 if __name__ == "__main__":

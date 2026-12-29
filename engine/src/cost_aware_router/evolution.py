@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import Counter
 import copy
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -22,11 +23,13 @@ from .evaluation import TRUSTED_VERIFICATION_TYPES, compute_metrics
 from .ledger import Ledger
 from .models import utc_now_iso
 from .policy import (
+    MODEL_TIER_NAMES,
     PolicyError,
     build_candidate_policy,
     check_candidate_against_baseline,
     load_policy_file,
     save_policy_file,
+    validate_model_tiers,
     validate_policy,
     validate_pricing,
 )
@@ -716,6 +719,156 @@ def _resolve_snapshot_path(snapshots_dir: Path, version: str) -> Path:
     return candidate
 
 
+def _load_authoritative_for_operator_update(
+    ledger: Ledger,
+    new_version: str,
+    action_label: str,
+) -> tuple[Dict[str, Any], str]:
+    """Load and validate the current authoritative policy before an operator update."""
+    if ledger.get_policy_version(new_version) is not None:
+        raise PolicyError(
+            f"Policy version '{new_version}' already exists; choose a new version identifier."
+        )
+    auth = ledger.get_authoritative_policy()
+    if auth is None:
+        raise PolicyError(
+            f"No authoritative active policy found in ledger; run 'car init' or 'car recover' before {action_label}."
+        )
+    if auth.get("error") or not isinstance(auth.get("policy"), dict):
+        raise PolicyError(
+            str(auth.get("error") or "Authoritative policy in ledger is unreadable.")
+        )
+    current = auth["policy"]
+    prev_version = str(current.get("version") or "v1").strip() or "v1"
+    if new_version == prev_version:
+        raise PolicyError(
+            f"new_version '{new_version}' must differ from active version '{prev_version}'."
+        )
+    return current, prev_version
+
+
+def _commit_operator_policy_version(
+    ledger: Ledger,
+    *,
+    current: Dict[str, Any],
+    prev_version: str,
+    updated: Dict[str, Any],
+    new_version: str,
+    active_path: Path,
+    snapshots_dir: Path,
+    snapshot_path: Path,
+    audit_event_type: str,
+    audit_detail: str,
+    audit_payload: Dict[str, Any],
+) -> None:
+    """Persist a validated operator policy update with snapshots, supersede, audit, and rollback."""
+    prev_active_bytes: Optional[bytes] = None
+    prev_snapshot_bytes: Optional[bytes] = None
+    prev_parent_snapshot_bytes: Optional[bytes] = None
+    snapshot_written = False
+    parent_snapshot_written = False
+    active_written = False
+    parent_snapshot_path: Optional[Path] = None
+
+    try:
+        policy_errors = validate_policy(updated)
+        if policy_errors:
+            raise PolicyError("Updated policy failed validation: " + "; ".join(policy_errors))
+
+        prev_active_bytes = active_path.read_bytes() if active_path.exists() else None
+        prev_snapshot_bytes = snapshot_path.read_bytes() if snapshot_path.exists() else None
+
+        try:
+            parent_snapshot_path = _resolve_snapshot_path(snapshots_dir, prev_version)
+        except PolicyError as exc:
+            parent_snapshot_path = None
+            ledger.log_audit(
+                event_type="policy_parent_snapshot_skipped",
+                severity="warning",
+                detail=f"Skipped parent snapshot for legacy active version '{prev_version}': {exc}",
+                payload={"previous_version": prev_version, "new_version": new_version},
+            )
+        if parent_snapshot_path is not None and not parent_snapshot_path.exists():
+            prev_parent_snapshot_bytes = None
+            save_policy_file(current, parent_snapshot_path)
+            parent_snapshot_written = True
+
+        # Warn if on-disk active.json drifted from the authoritative ledger version before overwriting.
+        if active_path.exists():
+            try:
+                disk_policy = json.loads(active_path.read_text(encoding="utf-8"))
+                disk_version = disk_policy.get("version") if isinstance(disk_policy, dict) else None
+            except Exception:
+                disk_version = "<unreadable>"
+            if disk_version != prev_version:
+                ledger.log_audit(
+                    event_type="active_policy_drift_overwritten",
+                    severity="warning",
+                    detail=(
+                        f"Overwriting drifted active.json (disk={disk_version!r}, "
+                        f"authoritative={prev_version!r}) with new version '{new_version}'."
+                    ),
+                    payload={
+                        "disk_version": str(disk_version),
+                        "authoritative_version": prev_version,
+                        "new_version": new_version,
+                    },
+                )
+
+        save_policy_file(updated, snapshot_path)
+        snapshot_written = True
+
+        prev_row = ledger.get_policy_version(prev_version)
+        if prev_row is not None and prev_row.get("status") == "active":
+            prev_policy_copy = copy.deepcopy(prev_row["policy"])
+            prev_policy_copy["status"] = "superseded"
+            ledger.save_policy_version(
+                version=prev_version,
+                parent_version=prev_row.get("parent_version"),
+                status="superseded",
+                policy=prev_policy_copy,
+                description=prev_row.get("description", ""),
+                evaluation=prev_row.get("evaluation"),
+            )
+
+        ledger.save_policy_version(
+            version=new_version,
+            parent_version=prev_version,
+            status="active",
+            policy=updated,
+            description=updated["description"],
+        )
+        ledger.log_audit(
+            event_type=audit_event_type,
+            severity="info",
+            detail=audit_detail,
+            payload=audit_payload,
+        )
+        save_policy_file(updated, active_path)
+        active_written = True
+    except Exception:
+        if active_written or (
+            active_path.exists()
+            and prev_active_bytes is not None
+            and active_path.read_bytes() != prev_active_bytes
+        ):
+            if prev_active_bytes is not None:
+                active_path.write_bytes(prev_active_bytes)
+            elif active_path.exists():
+                active_path.unlink()
+        if snapshot_written:
+            if prev_snapshot_bytes is not None:
+                snapshot_path.write_bytes(prev_snapshot_bytes)
+            elif snapshot_path.exists():
+                snapshot_path.unlink()
+        if parent_snapshot_written and parent_snapshot_path is not None:
+            if prev_parent_snapshot_bytes is not None:
+                parent_snapshot_path.write_bytes(prev_parent_snapshot_bytes)
+            elif parent_snapshot_path.exists():
+                parent_snapshot_path.unlink()
+        raise
+
+
 def update_policy_pricing(
     ledger: Ledger,
     pricing: Dict[str, Any],
@@ -738,179 +891,141 @@ def update_policy_pricing(
     if not isinstance(pricing, dict):
         raise PolicyError("pricing payload must be a JSON object")
 
-    prev_active_bytes: Optional[bytes] = None
-    prev_snapshot_bytes: Optional[bytes] = None
-    prev_parent_snapshot_bytes: Optional[bytes] = None
-    snapshot_written = False
-    parent_snapshot_written = False
-    active_written = False
     snapshot_path = _resolve_snapshot_path(snapshots_dir, new_version)
-    parent_snapshot_path: Optional[Path] = None
 
     with ledger.transaction():
-        try:
-            if ledger.get_policy_version(new_version) is not None:
-                raise PolicyError(
-                    f"Policy version '{new_version}' already exists; choose a new version identifier."
-                )
+        current, prev_version = _load_authoritative_for_operator_update(
+            ledger, new_version, "updating pricing"
+        )
+        updated = copy.deepcopy(current)
+        now = utc_now_iso()
+        if merge:
+            merged_pricing = copy.deepcopy(current.get("pricing") or {})
+            merged_models = dict(merged_pricing.get("models") or {})
+            incoming_models = pricing.get("models")
+            if not isinstance(incoming_models, dict):
+                raise PolicyError("pricing must be an object with a 'models' dict")
+            merged_models.update(copy.deepcopy(incoming_models))
+            for k, v in pricing.items():
+                if k != "models":
+                    merged_pricing[k] = copy.deepcopy(v)
+            merged_pricing["models"] = merged_models
+            new_pricing = merged_pricing
+        else:
+            new_pricing = copy.deepcopy(pricing)
 
-            auth = ledger.get_authoritative_policy()
-            if auth is None:
-                raise PolicyError(
-                    "No authoritative active policy found in ledger; run 'car init' or 'car recover' before updating pricing."
-                )
-            if auth.get("error") or not isinstance(auth.get("policy"), dict):
-                raise PolicyError(
-                    str(auth.get("error") or "Authoritative policy in ledger is unreadable.")
-                )
-            current = auth["policy"]
+        if not new_pricing.get("updated_at"):
+            new_pricing["updated_at"] = now
+        if not new_pricing.get("currency"):
+            new_pricing["currency"] = "USD"
 
-            prev_version = str(current.get("version") or "v1").strip() or "v1"
-            if new_version == prev_version:
-                raise PolicyError(
-                    f"new_version '{new_version}' must differ from active version '{prev_version}'."
-                )
+        pricing_errors = validate_pricing(new_pricing, require_configured=True)
+        if pricing_errors:
+            raise PolicyError("Invalid pricing configuration: " + "; ".join(pricing_errors))
 
-            updated = copy.deepcopy(current)
-            now = utc_now_iso()
-            if merge:
-                merged_pricing = copy.deepcopy(current.get("pricing") or {})
-                merged_models = dict(merged_pricing.get("models") or {})
-                incoming_models = pricing.get("models")
-                if not isinstance(incoming_models, dict):
-                    raise PolicyError("pricing must be an object with a 'models' dict")
-                merged_models.update(copy.deepcopy(incoming_models))
-                for k, v in pricing.items():
-                    if k != "models":
-                        merged_pricing[k] = copy.deepcopy(v)
-                merged_pricing["models"] = merged_models
-                new_pricing = merged_pricing
-            else:
-                new_pricing = copy.deepcopy(pricing)
+        updated["version"] = new_version
+        updated["parent_version"] = prev_version
+        updated["created_at"] = now
+        updated["status"] = "active"
+        updated["description"] = (
+            description.strip()
+            if isinstance(description, str) and description.strip()
+            else f"Manual pricing update ({new_pricing.get('version')}) from {prev_version}"
+        )
+        updated["pricing"] = new_pricing
 
-            if not new_pricing.get("updated_at"):
-                new_pricing["updated_at"] = now
-            if not new_pricing.get("currency"):
-                new_pricing["currency"] = "USD"
+        _commit_operator_policy_version(
+            ledger,
+            current=current,
+            prev_version=prev_version,
+            updated=updated,
+            new_version=new_version,
+            active_path=active_path,
+            snapshots_dir=snapshots_dir,
+            snapshot_path=snapshot_path,
+            audit_event_type="policy_pricing_updated",
+            audit_detail=(
+                f"Updated pricing via manual operator command: {prev_version} -> {new_version} "
+                f"(pricing_version={new_pricing.get('version')}, models={len(new_pricing['models'])})"
+            ),
+            audit_payload={
+                "version": new_version,
+                "previous_version": prev_version,
+                "pricing_version": new_pricing.get("version"),
+                "model_count": len(new_pricing["models"]),
+                "merge": bool(merge),
+            },
+        )
+    return updated
 
-            pricing_errors = validate_pricing(new_pricing, require_configured=True)
-            if pricing_errors:
-                raise PolicyError("Invalid pricing configuration: " + "; ".join(pricing_errors))
 
-            updated["version"] = new_version
-            updated["parent_version"] = prev_version
-            updated["created_at"] = now
-            updated["status"] = "active"
-            updated["description"] = (
-                description.strip()
-                if isinstance(description, str) and description.strip()
-                else f"Manual pricing update ({new_pricing.get('version')}) from {prev_version}"
-            )
-            updated["pricing"] = new_pricing
+def update_policy_model_tiers(
+    ledger: Ledger,
+    model_tiers: Dict[str, Any],
+    new_version: str,
+    active_path: Path,
+    snapshots_dir: Path,
+    *,
+    description: str = "",
+) -> Dict[str, Any]:
+    """Explicit operator-initiated ``tunable.model_tiers`` update.
 
-            policy_errors = validate_policy(updated)
-            if policy_errors:
-                raise PolicyError("Updated policy failed validation: " + "; ".join(policy_errors))
+    Creates and activates a new policy version whose ONLY change relative to the
+    current authoritative active policy is ``tunable.model_tiers``.
+    ``frozen_guardrails``, ``pricing``, ``system_mode``, and all other ``tunable``
+    keys are preserved verbatim. Archives a rollback snapshot of the previous active
+    policy if not already present.
+    """
+    new_version = _validate_policy_version_id(new_version, "new_version")
 
-            prev_active_bytes = active_path.read_bytes() if active_path.exists() else None
-            prev_snapshot_bytes = snapshot_path.read_bytes() if snapshot_path.exists() else None
+    tier_errors = validate_model_tiers(model_tiers)
+    if tier_errors:
+        raise PolicyError("Invalid model_tiers configuration: " + "; ".join(tier_errors))
 
-            try:
-                parent_snapshot_path = _resolve_snapshot_path(snapshots_dir, prev_version)
-            except PolicyError as exc:
-                parent_snapshot_path = None
-                ledger.log_audit(
-                    event_type="policy_parent_snapshot_skipped",
-                    severity="warning",
-                    detail=f"Skipped parent snapshot for legacy active version '{prev_version}': {exc}",
-                    payload={"previous_version": prev_version, "new_version": new_version},
-                )
-            if parent_snapshot_path is not None and not parent_snapshot_path.exists():
-                prev_parent_snapshot_bytes = None
-                save_policy_file(current, parent_snapshot_path)
-                parent_snapshot_written = True
+    normalized_tiers: Dict[str, List[str]] = {
+        tier: [m.strip() for m in model_tiers.get(tier, [])]
+        for tier in MODEL_TIER_NAMES
+    }
+    tier_counts = {tier: len(models) for tier, models in normalized_tiers.items()}
+    snapshot_path = _resolve_snapshot_path(snapshots_dir, new_version)
 
-            # Warn if on-disk active.json drifted from the authoritative ledger version before overwriting.
-            if active_path.exists():
-                try:
-                    disk_policy = json.loads(active_path.read_text(encoding="utf-8"))
-                    disk_version = disk_policy.get("version") if isinstance(disk_policy, dict) else None
-                except Exception:
-                    disk_version = "<unreadable>"
-                if disk_version != prev_version:
-                    ledger.log_audit(
-                        event_type="active_policy_drift_overwritten",
-                        severity="warning",
-                        detail=(
-                            f"Overwriting drifted active.json (disk={disk_version!r}, "
-                            f"authoritative={prev_version!r}) with new version '{new_version}'."
-                        ),
-                        payload={
-                            "disk_version": str(disk_version),
-                            "authoritative_version": prev_version,
-                            "new_version": new_version,
-                        },
-                    )
+    with ledger.transaction():
+        current, prev_version = _load_authoritative_for_operator_update(
+            ledger, new_version, "updating model tiers"
+        )
+        updated = copy.deepcopy(current)
+        now = utc_now_iso()
+        updated["version"] = new_version
+        updated["parent_version"] = prev_version
+        updated["created_at"] = now
+        updated["status"] = "active"
+        updated["description"] = (
+            description.strip()
+            if isinstance(description, str) and description.strip()
+            else f"Manual model_tiers update from {prev_version}"
+        )
+        updated_tunable = dict(updated.get("tunable") or {})
+        updated_tunable["model_tiers"] = normalized_tiers
+        updated["tunable"] = updated_tunable
 
-            save_policy_file(updated, snapshot_path)
-            snapshot_written = True
-
-            prev_row = ledger.get_policy_version(prev_version)
-            if prev_row is not None and prev_row.get("status") == "active":
-                prev_policy_copy = copy.deepcopy(prev_row["policy"])
-                prev_policy_copy["status"] = "superseded"
-                ledger.save_policy_version(
-                    version=prev_version,
-                    parent_version=prev_row.get("parent_version"),
-                    status="superseded",
-                    policy=prev_policy_copy,
-                    description=prev_row.get("description", ""),
-                    evaluation=prev_row.get("evaluation"),
-                )
-
-            ledger.save_policy_version(
-                version=new_version,
-                parent_version=prev_version,
-                status="active",
-                policy=updated,
-                description=updated["description"],
-            )
-            ledger.log_audit(
-                event_type="policy_pricing_updated",
-                severity="info",
-                detail=(
-                    f"Updated pricing via manual operator command: {prev_version} -> {new_version} "
-                    f"(pricing_version={new_pricing.get('version')}, models={len(new_pricing['models'])})"
-                ),
-                payload={
-                    "version": new_version,
-                    "previous_version": prev_version,
-                    "pricing_version": new_pricing.get("version"),
-                    "model_count": len(new_pricing["models"]),
-                    "merge": bool(merge),
-                },
-            )
-            save_policy_file(updated, active_path)
-            active_written = True
-        except Exception:
-            if active_written or (
-                active_path.exists()
-                and prev_active_bytes is not None
-                and active_path.read_bytes() != prev_active_bytes
-            ):
-                if prev_active_bytes is not None:
-                    active_path.write_bytes(prev_active_bytes)
-                elif active_path.exists():
-                    active_path.unlink()
-            if snapshot_written:
-                if prev_snapshot_bytes is not None:
-                    snapshot_path.write_bytes(prev_snapshot_bytes)
-                elif snapshot_path.exists():
-                    snapshot_path.unlink()
-            if parent_snapshot_written and parent_snapshot_path is not None:
-                if prev_parent_snapshot_bytes is not None:
-                    parent_snapshot_path.write_bytes(prev_parent_snapshot_bytes)
-                elif parent_snapshot_path.exists():
-                    parent_snapshot_path.unlink()
-            raise
+        _commit_operator_policy_version(
+            ledger,
+            current=current,
+            prev_version=prev_version,
+            updated=updated,
+            new_version=new_version,
+            active_path=active_path,
+            snapshots_dir=snapshots_dir,
+            snapshot_path=snapshot_path,
+            audit_event_type="policy_model_tiers_updated",
+            audit_detail=(
+                f"Updated model_tiers via manual operator command: {prev_version} -> {new_version} "
+                f"(flagship={tier_counts['flagship']}, balanced={tier_counts['balanced']}, fast={tier_counts['fast']})"
+            ),
+            audit_payload={
+                "version": new_version,
+                "previous_version": prev_version,
+                "tier_counts": tier_counts,
+            },
+        )
     return updated

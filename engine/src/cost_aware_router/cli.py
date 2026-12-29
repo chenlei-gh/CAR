@@ -48,6 +48,7 @@ from .evolution import (
     gate_policy_promotion,
     propose_policy_candidate,
     rollback_policy,
+    update_policy_model_tiers,
     update_policy_pricing,
 )
 from .experiments import (
@@ -586,6 +587,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Merge provided pricing.models into the current active pricing.models instead of replacing them.",
     )
+    p_pst = p_pol_sub.add_parser(
+        "set-tiers",
+        help="Explicit operator-initiated tunable.model_tiers update (creates a versioned active policy without altering guardrails, pricing, or other tunable rules).",
+    )
+    p_pst.add_argument("--version", required=True, help="New policy version identifier (must not already exist).")
+    p_pst.add_argument(
+        "--tiers",
+        required=True,
+        help="JSON file path or inline JSON object mapping flagship/balanced/fast to model ID lists.",
+    )
+    p_pst.add_argument("--description", default="", help="Optional description for this model_tiers update.")
     p_pg = p_pol_sub.add_parser("gate")
     p_pg.add_argument("--candidate-version", required=True)
     p_pg.add_argument("--baseline-heldout", default=None)
@@ -1172,16 +1184,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                 } if args.health else {}),
             } for mid, p in profiles.items()}})
 
-        # experience add, sample record, and policy set-pricing must never bootstrap a ledger: require an initialized, healthy ledger first.
+        # experience add, sample record, and manual policy updates must never bootstrap a ledger: require an initialized, healthy ledger first.
         if (
             (args.command == "experience" and args.experience_cmd == "add")
             or (args.command == "sample" and args.sample_cmd == "record")
-            or (args.command == "policy" and args.policy_cmd == "set-pricing")
+            or (args.command == "policy" and args.policy_cmd in ("set-pricing", "set-tiers"))
         ) and authoritative_policy is None:
             if args.command == "experience":
                 action_label = "recording experiences"
             elif args.command == "sample":
                 action_label = "recording samples"
+            elif args.policy_cmd == "set-tiers":
+                action_label = "updating model tiers"
             else:
                 action_label = "updating pricing"
             out = {
@@ -1569,6 +1583,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "parent_version": updated["parent_version"],
                             "pricing_version": updated["pricing"].get("version"),
                             "model_count": len(updated["pricing"].get("models", {})),
+                        }
+                    )
+                if args.policy_cmd == "set-tiers":
+                    tiers_payload = _load_json_arg(args.tiers)
+                    updated = update_policy_model_tiers(
+                        ledger,
+                        model_tiers=tiers_payload,
+                        new_version=args.version,
+                        active_path=paths["active_policy"],
+                        snapshots_dir=paths["snapshots"],
+                        description=args.description,
+                    )
+                    tiers = updated["tunable"]["model_tiers"]
+                    return _emit(
+                        {
+                            "status": "active",
+                            "version": updated["version"],
+                            "parent_version": updated["parent_version"],
+                            "tier_counts": {k: len(v) for k, v in tiers.items()},
                         }
                     )
 
