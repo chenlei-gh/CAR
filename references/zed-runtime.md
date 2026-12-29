@@ -43,9 +43,7 @@ Do **not** promise or imply capabilities that this skill cannot perform in Zed:
 - If a user requests a specific model that is absent or unsupported for native `spawn_agent`, mark it `unavailable` (or `unknown` if the listing is incomplete), explain clearly, and do **not** silently substitute another model.
 - Only omit `model` to inherit the user's configured default when no specific override was requested and fallback is allowed.
 
-For fresh delegation, discover once per valid session inventory, compare role fit and pin the exact native ID. Use static `* 任务` labels (batch: `* 01 任务`, stable across retries). Do not repeat the model name inside `label` when passing `model` explicitly—Zed already appends `· <model>`; add only the provider suffix on cross-provider name collisions, or `· 默认未确认` when `model` is omitted for allowed fallback. Use plain Markdown blockquotes for CAR chat only, escaping the leading asterisk; no bold or code styling. Recap blockers first, verification in words, role and exact requested ID once; never shorten call IDs. On resume reuse the prior label identity, never pass `model` with `session_id`.
-
-Before broad exploration on non-Fast-Path work, the parent posts one `路由决策` notice (direct, planned delegation or blocked, with reason), even with zero children. Add a `主代理 · <name>` line only when the host explicitly supplies the active model name; never print a placeholder or discover models just for the notice.
+For dispatch labels, `> \*` chat notices (`路由决策`, optional host-supplied `主代理` line), batch recaps, and empty-output stop-loss, use the single authoritative rules in `SKILL.md` ("Decision Checkpoint" and "Zed Runtime & Dispatch Display") rather than duplicating them here.
 
 ## 5. Skill Installation Locations in Zed
 
