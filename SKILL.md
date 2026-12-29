@@ -44,9 +44,14 @@ Skip model discovery, capability profiling, cost estimation, and delegation when
 
 Execute directly, verify proportionally, and do not narrate routing decisions.
 
-## Decision checkpoint
+## Decision checkpoint — assess decomposition before broad reads
 
-A missing routing keyword is not a shortcut. For complex work, after initial scoping and before broad reads or implementation, state one choice: direct with a reason, delegate with roles and disjoint scopes, or blocked with the missing prerequisite. If scope is unclear, make one bounded batch of targeted checks, then decide. Independent lookups alone do not require delegation.
+A missing routing keyword is not a shortcut. For complex work, after initial scoping and before broad reads or implementation, state one choice: direct with a reason, delegate with roles and disjoint scopes, or blocked with the missing prerequisite. If scope is unclear, make one bounded batch of targeted checks, then decide. For large or long-running tasks, split by deliverable, not file count. Briefly identify each ready item's input, output, dependencies, resource owner and acceptance check. Explain a direct choice with a concrete constraint or cost, not just a preference for L1.
+
+- **Explore:** Keep cheap lookups in L1. For two or more independent deep investigations, default to parallel read-only researchers; request concise findings with file/line evidence, dependencies and gaps, not raw sources. Isolate a single context-heavy branch with L2 when useful.
+- **Implement:** Freeze shared contracts first. For two or more substantial ready slices, dispatch authorized executors concurrently only after confirming disjoint files and resources. Queue excess work; serialize shared generation, locks, DB and build outputs. Respect capability, privacy, budget, depth and concurrency limits throughout.
+- **Reassess:** At phase changes, new independent work, context pressure, a stall or compaction, check outstanding sessions and re-plan only remaining work. Preserve verified results; retry only the failed slice. Announce changed decisions as 路由调整. The parent integrates and runs acceptance checks; use a fresh independent reviewer/verifier for material residual risk.
+- **Engine boundary:** When using `car route`, describe the current phase, not the whole backlog. Check authorization and `execution_allowed` before dispatch. A `phase_plan` is advisory, not a spawn; it cannot establish resource independence or grant permission.
 
 For non-Fast-Path work, the parent posts one visible chat notice at this checkpoint, even with zero subagents. Use the user's language and the Dispatch display style. Always include the route line; add a parent line only when the host explicitly names the active parent model:
 
@@ -54,7 +59,7 @@ For non-Fast-Path work, the parent posts one visible chat notice at this checkpo
 
 > \* 主代理 · <host-supplied name>
 >
-> \* 路由决策 · 委派执行，两个模块写入范围互不重叠
+> \* 路由决策 · 计划并行实现，两个模块写入范围互不重叠
 
 Show the active model name only when explicitly supplied by the current host. Otherwise omit the parent line entirely; never print a placeholder such as 主模型未确认, and never infer the name from a configured default, available models, old threads or a child request. Do not query stores or discover models just for this notice. Announce planned delegation as planned, not started. Repeat only changed lines when model or strategy changes. Suppress notices for Fast Path, child agents and output-only contracts.
 
@@ -73,7 +78,7 @@ Pick the simplest path that satisfies the task:
 | **L3** | Parallel subagents | Genuinely independent subtasks with non-overlapping write scopes and shared resources, where benefit exceeds orchestration cost. |
 | **L4** | External agent / provider | Configured, authorized external runtime offering a required tool, modality, or isolation unavailable natively. |
 
-Prefer **L1 parallel tool calls** over **L3 parallel subagents** for independent information retrieval or deterministic operations. Use subagents for independent reasoning or execution, not merely for concurrent tool calls.
+Prefer **L1 parallel tool calls** for small independent lookups or deterministic checks, not for deep cross-module analysis. Use subagents for independent reasoning or execution, not merely for concurrent tool calls.
 
 ## Execution Modes
 

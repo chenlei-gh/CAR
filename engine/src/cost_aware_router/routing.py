@@ -8,6 +8,9 @@ Principles:
 - Anti-selection-bias logging: record candidate_models, excluded_models, and
   selection_probabilities on every routing decision for future counterfactual review.
 - High-risk protection: never explore unverified models on high-risk tasks.
+- Proactive parallel phase planning: tasks with >= 2 explicitly conflict-free independent
+  work items fan out to parallel workers (write-authorized executors, or read-only
+  researchers) without displacing deliberation/verification roles or concurrency caps.
 """
 
 from __future__ import annotations
@@ -130,18 +133,45 @@ def route_task(
     if task.requires_external_research and "researcher" not in roles:
         roles.append("researcher")
 
-    if task.independent_subtasks > 1 and task.non_overlapping_writes and task.task_class == "parallel_modules":
-        exec_count = min(task.independent_subtasks, max_conc)
-        roles = ["executor"] * exec_count
-    elif task.independent_subtasks > 1 and not task.non_overlapping_writes:
+    # Explicit overlap declaration: strip executors (never non-executor / required roles).
+    if task.independent_subtasks > 1 and task.non_overlapping_writes is False and "executor" in roles:
         warnings.append(
             "Overlapping write scope detected: parallel executors forbidden; run sequentially on one path."
         )
         roles = [r for r in roles if r != "executor"]
-        if task.task_class == "parallel_modules":
-            roles = []
 
-    roles = roles[:max_conc]
+    # Step 3b: Proactive parallel phase planning (independent work items >= 2).
+    # Never drops deliberation/verification roles, never exceeds max_conc or adds
+    # calls beyond max_calls.
+    roles, phase_plan, phase_warnings = plan_parallel_phase(
+        task=task,
+        base_roles=roles,
+        max_concurrent=max_conc,
+        tunable=tunable,
+        max_calls=max_calls,
+    )
+    warnings.extend(phase_warnings)
+
+    # Step 3c: Write-role safety gate on EVERY non-fast path (static role_defaults,
+    # switch off, expansion): executors require a write-authorized task, and more
+    # than one executor (parallel writing) requires an explicit non_overlapping_writes=True.
+    roles, gate_info, gate_warnings = enforce_write_role_safety(task, roles)
+    phase_plan["write_role_gate"] = gate_info
+    warnings.extend(gate_warnings)
+
+    if len(roles) > max_calls:
+        warnings.append(
+            f"Planned {len(roles)} subagent calls exceed max_calls={max_calls}; required roles are not cut "
+            "and added parallel calls are capped, so this overflow comes from the baseline plan - "
+            "strict preflight or budget reservation will block the excess calls."
+        )
+
+    # Step 3d: Lay the roles out as ordered phases (support -> parallel work ->
+    # independent verification). A phase holding more roles than max_conc is split
+    # into sequential chunks, so no required role is ever dropped by the concurrency
+    # cap; the flattened phase order is the single source of truth for `roles`.
+    roles, phases = build_phases(roles, max_conc, worker_role=phase_plan.get("worker_role"))
+    finalize_phase_plan(phase_plan, roles, phases, phase_plan.get("worker_role"))
 
     # Step 4: Execution path (L0-L4)
     if len(roles) == 0:
@@ -152,7 +182,8 @@ def route_task(
         reason = f"Single specialist role ({roles[0]}): {delib.reason}"
     else:
         execution_path = "L3"
-        reason = f"Parallel independent roles ({', '.join(roles)}): {delib.reason}"
+        mode = "Parallel" if any(p["parallel"] for p in phases) else "Sequential"
+        reason = f"{mode} role plan ({', '.join(roles)}): {delib.reason}"
 
     # Step 5: Model selection (progressive, cautious, anti-selection-bias)
     candidates = list(available_models or [])
@@ -206,6 +237,7 @@ def route_task(
         "task_budget_usd": effective_budget_usd,
         "max_calls": max_calls,
         "planned_subagent_calls": len(roles),
+        "sequential_phases": len(phases),
         "max_delegation_depth": int(guardrails.get("max_delegation_depth", 1)),
         "max_retries_per_subtask": int(tunable.get("default_max_retries_per_subtask", 1)),
         "max_escalations_per_task": int(tunable.get("default_max_escalations_per_task", 2)),
@@ -364,6 +396,7 @@ def route_task(
         proposed_models=proposed_models,
         voi_assessment=voi_assessment,
         decision_snapshot=decision_snapshot,
+        phase_plan=phase_plan,
     )
 
 
@@ -434,6 +467,322 @@ def _is_fast_path(task: TaskSpec) -> bool:
         and not task.requires_external_research
         and task.independent_subtasks <= 1
     )
+
+
+# Task classes whose independent work items may be fanned out to parallel executors.
+PARALLEL_EXECUTOR_CLASSES = ("refactor_large", "complex_bugfix", "parallel_modules")
+# Task class whose independent work items are split across read-only researchers.
+PARALLEL_RESEARCHER_CLASS = "research"
+# Roles that constitute the independent verification phase; never displaced by workers.
+VERIFICATION_ROLES = ("reviewer", "critic", "verifier")
+# The only write role; assigning it anywhere requires a write-authorized task.
+WRITE_ROLE = "executor"
+# Write levels that count as "write authorized" for assigning executors.
+# external_write / destructive still require explicit user authorization the router
+# cannot confirm at planning time, so they fail closed (no write executors).
+PARALLEL_WRITE_LEVELS = ("reversible_write",)
+
+
+def _write_authorized(task: TaskSpec) -> bool:
+    return task.side_effect_level in PARALLEL_WRITE_LEVELS and task.reversible
+
+
+def enforce_write_role_safety(
+    task: TaskSpec,
+    roles: List[str],
+) -> Tuple[List[str], Dict[str, Any], List[str]]:
+    """Apply the write-role gate on every non-fast routing path.
+
+    - Any ``executor`` requires a write-authorized task; otherwise all executors are
+      removed (read-only / unauthorized tasks never get write executors, not even
+      from static ``role_defaults`` or when planning is switched off).
+    - More than one ``executor`` is parallel writing and requires an explicit
+      ``non_overlapping_writes=True``; otherwise the executors are collapsed to one
+      (sequential write).
+    - Non-executor roles (reviewer / critic / verifier / researcher) are never touched.
+    """
+    warnings: List[str] = []
+    before = sum(1 for r in roles if r == WRITE_ROLE)
+    info: Dict[str, Any] = {
+        "write_authorized": _write_authorized(task),
+        "non_overlapping_writes_confirmed": task.non_overlapping_writes is True,
+        "executors_before": before,
+        "executors_after": before,
+        "action": "none",
+    }
+    if before == 0:
+        return list(roles), info, warnings
+
+    if not info["write_authorized"]:
+        roles = [r for r in roles if r != WRITE_ROLE]
+        info["action"] = "removed_all_executors"
+        warnings.append(
+            f"Removed {before} executor role(s): side_effect_level='{task.side_effect_level}' with "
+            f"reversible={task.reversible} is not write-authorized; read-only/unauthorized tasks never "
+            "get write executors (requires side_effect_level='reversible_write' and reversible=true)."
+        )
+    elif before > 1 and not info["non_overlapping_writes_confirmed"]:
+        kept_one = False
+        trimmed: List[str] = []
+        for r in roles:
+            if r == WRITE_ROLE:
+                if kept_one:
+                    continue
+                kept_one = True
+            trimmed.append(r)
+        roles = trimmed
+        info["action"] = "collapsed_to_single_executor"
+        warnings.append(
+            f"Parallel write execution requires explicit non_overlapping_writes=true "
+            f"(got {task.non_overlapping_writes!r}); collapsed {before} executors to 1 sequential executor."
+        )
+
+    info["executors_after"] = sum(1 for r in roles if r == WRITE_ROLE)
+    return roles, info, warnings
+
+
+def _phase_category(role: str, worker_role: Optional[str]) -> str:
+    """Map a role to its phase bucket: support, work, verification or other."""
+    if worker_role is not None and role == worker_role:
+        return "work"
+    if role in VERIFICATION_ROLES:
+        return "verification"
+    if role == "researcher":
+        return "support"
+    return "other"
+
+
+def build_phases(roles: List[str], max_conc: int, worker_role: Optional[str] = None) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """Lay roles out as ordered phases and return ``(flattened_roles, phases)``.
+
+    Roles keep their relative order inside one bucket; buckets run support -> other
+    -> work -> verification so the independent verification phase stays last and
+    required research (support) precedes the work it informs. Only the ``work``
+    bucket (the proactive parallel workers) runs in parallel; every other bucket is
+    sequential. A bucket with more roles than ``max_conc`` is split into sequential
+    chunks of at most ``max_conc`` roles, so a low concurrency cap slows the plan
+    down instead of silently dropping a required deliberation role.
+    """
+    order = ("support", "other", "work", "verification")
+    buckets: Dict[str, List[str]] = {k: [] for k in order}
+    for role in roles:
+        buckets[_phase_category(role, worker_role)].append(role)
+
+    names = {
+        "support": "support",
+        "other": "support",
+        "work": "parallel_work",
+        "verification": "independent_verification",
+    }
+    phases: List[Dict[str, Any]] = []
+    flat: List[str] = []
+    for key in order:
+        bucket = buckets[key]
+        if not bucket:
+            continue
+        parallel = key == "work"
+        for start in range(0, len(bucket), max(1, max_conc)):
+            chunk = bucket[start:start + max(1, max_conc)]
+            phases.append({
+                "phase": names[key],
+                "roles": list(chunk),
+                "count": len(chunk),
+                "parallel": parallel and len(chunk) > 1,
+                "read_only": all(r != WRITE_ROLE for r in chunk),
+            })
+            flat.extend(chunk)
+    return flat, phases
+
+
+def finalize_phase_plan(
+    plan: Dict[str, Any],
+    roles: List[str],
+    phases: List[Dict[str, Any]],
+    worker_role: Optional[str],
+) -> None:
+    """Derive the final plan metadata from the roles that survived every gate.
+
+    Called after the write-role gate and phase layout, so ``parallel`` /
+    ``worker_count`` / ``planned_role_count`` / ``added_calls`` always describe
+    the plan that is actually returned. ``status`` keeps the planner's verdict
+    (``withheld`` / ``off`` / ``not_applicable``) but never claims ``expanded``
+    unless the final plan really runs >= 2 workers in parallel.
+    """
+    baseline_role_count = int(plan.get("baseline_role_count", 0))
+    worker_count = sum(1 for r in roles if r == worker_role) if worker_role else 0
+    parallel = any(p["parallel"] for p in phases)
+    plan["phases"] = phases
+    plan["worker_count"] = worker_count
+    plan["planned_role_count"] = len(roles)
+    plan["added_calls"] = max(0, len(roles) - baseline_role_count)
+    plan["parallel"] = parallel
+    if plan.get("status") in ("withheld", "off", "not_applicable"):
+        plan["expanded"] = False
+        return
+    plan["status"] = "expanded" if parallel else "sequential"
+    plan["expanded"] = int(plan.get("added_calls", 0)) > 0 and parallel
+
+
+def plan_parallel_phase(
+    task: TaskSpec,
+    base_roles: List[str],
+    max_concurrent: int,
+    tunable: Optional[Dict[str, Any]] = None,
+    max_calls: Optional[int] = None,
+) -> Tuple[List[str], Dict[str, Any], List[str]]:
+    """Plan proactive parallel worker phases for tasks with >= 2 independent work items.
+
+    Hard gates (code-level, not tunable):
+    - requires ``independent_subtasks >= 2``;
+    - executor expansion (``PARALLEL_EXECUTOR_CLASSES``) requires an explicit
+      ``non_overlapping_writes=True`` AND a write-authorized task
+      (``side_effect_level='reversible_write'`` and ``reversible``);
+    - ``research`` is split into read-only ``researcher`` roles only (never executors) and
+      needs no write declaration at all;
+    - workers form their own phase, so they never displace deliberation/verification
+      roles (reviewer/critic/verifier) or a required researcher; concurrency is
+      respected per phase by ``build_phases``;
+    - newly added calls never push the plan beyond ``max_calls``; required roles are
+      never cut to make room (the baseline plan is returned unchanged instead).
+
+    Returns ``(roles, phase_plan, warnings)``. ``phase_plan['status']`` is one of
+    ``expanded`` | ``sequential`` | ``withheld`` | ``off`` | ``not_applicable``.
+    """
+    cfg = tunable or {}
+    enabled = bool(cfg.get("parallel_phase_planning_enabled", True))
+    max_workers_cap = int(cfg.get("max_parallel_workers_per_task", max_concurrent))
+
+    plan: Dict[str, Any] = {
+        "enabled": enabled,
+        "status": "not_applicable",
+        "expanded": False,
+        "parallel": False,
+        "strategy": None,
+        "independent_subtasks": int(task.independent_subtasks),
+        "non_overlapping_writes": task.non_overlapping_writes,
+        "non_overlapping_writes_confirmed": task.non_overlapping_writes is True,
+        "write_authorized": _write_authorized(task),
+        "worker_role": None,
+        "worker_count": 0,
+        "baseline_worker_count": 0,
+        "baseline_role_count": len(base_roles),
+        "planned_role_count": len(base_roles),
+        "added_calls": 0,
+        "max_calls": max_calls,
+        "limited_by": None,
+        "phases": [],
+        "withheld_reason": None,
+    }
+    warnings: List[str] = []
+
+    if task.independent_subtasks < 2:
+        plan["withheld_reason"] = "independent_subtasks < 2"
+        return list(base_roles), plan, warnings
+
+    if task.task_class in PARALLEL_EXECUTOR_CLASSES:
+        strategy = "parallel_executors"
+        worker_role = WRITE_ROLE
+    elif task.task_class == PARALLEL_RESEARCHER_CLASS:
+        strategy = "parallel_researchers"
+        worker_role = "researcher"
+    else:
+        plan["withheld_reason"] = (
+            f"task_class '{task.task_class}' is not eligible for proactive parallel expansion"
+        )
+        return list(base_roles), plan, warnings
+
+    if not enabled:
+        plan["status"] = "off"
+        plan["strategy"] = strategy
+        plan["withheld_reason"] = "parallel_phase_planning_enabled is false"
+        warnings.append(
+            "Proactive parallel phase planning disabled by policy "
+            "(tunable.parallel_phase_planning_enabled=false); keeping baseline roles."
+        )
+        return list(base_roles), plan, warnings
+
+    if worker_role == WRITE_ROLE:
+        if not _write_authorized(task):
+            plan["status"] = "withheld"
+            plan["strategy"] = strategy
+            plan["withheld_reason"] = (
+                f"side_effect_level='{task.side_effect_level}' (reversible={task.reversible}) is not "
+                "write-authorized; executor expansion requires side_effect_level='reversible_write'"
+            )
+            warnings.append(
+                "Parallel executor expansion withheld: task declares >= 2 independent work items but is not "
+                "write-authorized (requires side_effect_level='reversible_write' and reversible=true)."
+            )
+            return list(base_roles), plan, warnings
+        if task.non_overlapping_writes is not True:
+            plan["status"] = "withheld"
+            plan["strategy"] = strategy
+            plan["withheld_reason"] = (
+                "non_overlapping_writes is not explicitly true; parallel write expansion requires "
+                "an explicit non_overlapping_writes=true confirmation"
+                + (" (overlap declared)" if task.non_overlapping_writes is False else " (undeclared)")
+            )
+            if task.non_overlapping_writes is not False:
+                warnings.append(
+                    "Parallel executor expansion withheld: non_overlapping_writes was not explicitly confirmed "
+                    "(pass non_overlapping_writes=true to enable parallel write expansion)."
+                )
+            return list(base_roles), plan, warnings
+
+    baseline_worker_count = sum(1 for r in base_roles if r == worker_role)
+    # Added calls (worker_count - baseline_worker_count) must keep the plan within max_calls;
+    # required roles are never cut, so the floor is the baseline worker count itself.
+    call_room = None if max_calls is None else int(max_calls) - len(base_roles)
+    allowed_workers = (
+        max(int(task.independent_subtasks), baseline_worker_count)
+        if call_room is None
+        else baseline_worker_count + max(0, call_room)
+    )
+    requested = min(int(task.independent_subtasks), max_workers_cap)
+    # The worker phase runs in parallel, so it alone must fit inside max_concurrent.
+    # (Non-worker roles never compete for these slots: they get their own phases.)
+    worker_phase_room = max(1, max_concurrent)
+
+    plan["strategy"] = strategy
+    plan["worker_role"] = worker_role
+    plan["baseline_worker_count"] = baseline_worker_count
+
+    worker_count = min(requested, allowed_workers, max(worker_phase_room, baseline_worker_count))
+    if worker_count < baseline_worker_count:
+        # Baseline already exceeds a cap (max_calls); keep it intact, never cut.
+        worker_count = baseline_worker_count
+
+    bounds = []
+    if worker_count < int(task.independent_subtasks):
+        if worker_count == max_workers_cap:
+            bounds.append("max_parallel_workers_per_task")
+        if worker_count == worker_phase_room:
+            bounds.append("max_concurrent_subagents")
+        if worker_count == allowed_workers and max_calls is not None:
+            bounds.append("max_calls")
+    plan["limited_by"] = "+".join(bounds) if bounds else None
+
+    if worker_count < 2:
+        # Nothing can be added without cutting required roles or exceeding a cap:
+        # a cap-bound single worker is withheld; a single independent item is simply sequential.
+        capped = worker_count < requested
+        plan["status"] = "withheld" if capped else "sequential"
+        plan["worker_count"] = worker_count
+        plan["withheld_reason"] = (
+            f"no room to add parallel {worker_role} calls within max_calls={max_calls}; "
+            f"baseline roles ({len(base_roles)}) are kept intact and required roles are never cut"
+            if capped and worker_count == allowed_workers
+            else (f"no room to add parallel {worker_role} calls within max_concurrent={max_concurrent}" if capped else None)
+        )
+        return list(base_roles), plan, warnings
+
+    roles = [worker_role] * worker_count + [r for r in base_roles if r != worker_role]
+    plan["status"] = "expanded"
+    plan["expanded"] = worker_count > baseline_worker_count
+    plan["worker_count"] = worker_count
+    plan["planned_role_count"] = len(roles)
+    plan["added_calls"] = len(roles) - len(base_roles)
+    return roles, plan, warnings
 
 
 def _select_models_for_roles(

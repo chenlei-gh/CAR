@@ -41,6 +41,8 @@
     "default_max_calls_per_task": 8,
     "default_max_retries_per_subtask": 1,
     "default_max_escalations_per_task": 2,
+    "parallel_phase_planning_enabled": true,
+    "max_parallel_workers_per_task": 3,
     "max_cross_exam_rounds": 1,
     "max_extra_rounds": 1,
     "action_convergence_skips_cross_exam": true,

@@ -4,12 +4,12 @@ Use this guide when considering or executing L2 (single subagent), L3 (parallel 
 
 ## 1. Parallel Tool Calls vs Parallel Subagents
 
-- **Use L1 parallel tool calls** when tasks are independent lookups, reads, searches, or deterministic checks.
+- **Use L1 parallel tool calls** for lightweight independent lookups, reads, searches, or deterministic checks.
 - **Use L2 single subagent** when one bounded task benefits from a different model, isolated context, or focused specialist scope.
-- **Use L3 parallel subagents** only when subtasks are genuinely independent, non-trivial enough to justify orchestration overhead, and have non-overlapping write/resource scopes.
+- **Use L3 parallel subagents** for genuinely independent, non-trivial reasoning or execution with non-overlapping resources. Two or more independent deep-research questions default to parallel `read_only` researchers returning concise cited summaries, unless a stated split exception applies.
 - **Use L4 external agent** only when configured, authorized, and offering a material capability (required tool, modality, or isolated runtime) unavailable natively.
 
-Normally keep L3 to **2–3 concurrent subagents** and delegation depth to **1**.
+Assess splitting for every large task. Default to splitting independent work; stay unsplit only for a stated coupling, overhead, risk, or authorization reason. Set least-privilege access and explicit budget, delegation-depth, and concurrency limits for every delegation; normally use depth **1** and at most **3 concurrent subagents**.
 
 ### Good vs Bad Parallel Splits
 - **Good:** independent investigation of separate technical options; separate test design and code review (with read-only scopes); disjoint module edits with fixed contracts.
@@ -28,19 +28,21 @@ Parallel safety depends on **both** file disjointness and implicit shared resour
 | Edit source files | Run auto-formatter | Overwritten edits |
 | Process workflow A | Append shared log/file | Concurrent write race |
 
-Fix contracts or sequence dependent writes before parallelizing.
+Before parallel implementation, fix contracts/interfaces, ownership, and acceptance criteria, then assign disjoint files/resources. The parent integrates and verifies; add an independent `reviewer` or `verifier` according to risk. Sequence dependent writes instead of parallelizing them.
 
 ## 3. Delegation Checklist (Every Subagent Call)
 
 Include:
 1. One precise objective and explicit non-goals/scope boundaries.
 2. Relevant context only (prefer the handoff brief in `context-management.md`).
-3. Allowed tools and action level (`read_only` vs `reversible_write`).
-4. Explicit instruction not to delegate further or touch shared state unless authorized.
+3. Allowed tools and least-privilege action level (`read_only` vs `reversible_write`).
+4. Explicit budget, delegation-depth, and concurrency limits; no sub-delegation, and no shared-state access unless authorized.
 5. Required output format with file/line/test/URL citations.
 6. Objective acceptance criteria.
 
 The **parent agent** remains responsible for integration, conflict resolution, verification, and the final user response.
+
+After a phase change, stall, or confirmed compaction, preserve verified results and schedule only unfinished or unverified work. Do not restart completed tasks or repeat stalled probes without new evidence.
 
 ## 4. Resolving Multi-Agent Disagreements
 

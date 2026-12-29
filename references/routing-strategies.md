@@ -39,7 +39,14 @@ Rules:
 
 ## 3. Phase-Aware Routing
 
-For complex tasks, route distinct execution phases independently when their capability requirements differ materially:
+For complex tasks, route distinct execution phases independently when their capability requirements differ materially.
+
+### Split Decision (Required for Large Tasks)
+
+- Explicitly assess splitting. Default to splitting independent work; stay unsplit only for a stated coupling, overhead, risk, or authorization reason.
+- Keep lightweight lookups on L1. Two or more independent deep-research questions default to L3 parallel `read_only` researchers returning concise cited summaries.
+- Fix contracts/interfaces, ownership, and acceptance criteria before parallel implementation; assign disjoint files/resources. The parent integrates and verifies, with independent review according to risk.
+- Set least-privilege access and explicit budget, delegation-depth, and concurrency limits (normally depth **1**, at most **3 concurrent subagents**).
 
 | Phase | Primary Capabilities | Typical Route |
 |---|---|---|
@@ -73,7 +80,8 @@ Re-evaluate the active route only when new evidence materially changes complexit
 | Signal | Adjustment |
 |---|---|
 | Actual complexity turns out higher | Upgrade analysis depth, split phases, or escalate capability. |
-| New independent subtasks emerge | Consider safe parallelism (check shared resources first). |
+| New independent subtasks emerge | Apply the split decision and check shared resources before parallelizing. |
+| Phase change, stall, or confirmed compaction | Preserve verified results and schedule only unfinished or unverified work; do not restart completed tasks. |
 | Task turns out simpler than expected | De-escalate and cancel unnecessary planned delegation. |
 | Clear root cause found early | Stop unrelated exploration and proceed to fix + verify. |
 | Context grows noisy or constrained | Compress non-essential context or isolate in a focused subtask. |

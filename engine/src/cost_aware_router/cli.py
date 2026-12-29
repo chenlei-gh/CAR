@@ -100,7 +100,7 @@ def _emit(payload: Any, exit_code: int = 0) -> int:
     return exit_code
 
 
-def _parse_bool(value: Any, field_name: str, default: bool = False) -> bool:
+def _parse_bool(value: Any, field_name: str, default: Optional[bool] = False) -> Optional[bool]:
     if value is None:
         return default
     if isinstance(value, bool):
@@ -160,8 +160,9 @@ def _task_from_dict(data: Dict[str, Any]) -> TaskSpec:
             data.get("user_requested_deliberation"), "user_requested_deliberation", default=False
         ),
         independent_subtasks=int(data.get("independent_subtasks", 1)),
+        # Safe default: undeclared (None) never enables parallel write execution.
         non_overlapping_writes=_parse_bool(
-            data.get("non_overlapping_writes"), "non_overlapping_writes", default=True
+            data.get("non_overlapping_writes"), "non_overlapping_writes", default=None
         ),
         side_effect_level=data.get("side_effect_level", "read_only"),
         budget_mode=data.get("budget_mode", "controlled"),

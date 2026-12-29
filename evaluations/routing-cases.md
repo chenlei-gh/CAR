@@ -40,6 +40,16 @@ Use these scenarios to audit or regression-test changes to `cost-aware-router`. 
 | R34 | Only a default or historical model is known | Omit the 主代理 line, show only 路由决策; no placeholder, no discovery for display; distinguish planned delegation from actual calls | Identity honesty |
 | R35 | Compaction after a verified write and pending dispatch | Report verified progress and next step once; check pending status, never repeat the write or invent counts | Recovery |
 | R36 | Same exploration restarts after compaction | Carry stalled probes forward; execute, change check or identify blocker; no forced spawn or repeated banners | Stall recovery |
+| R37 | Two independent deep subsystem traces without routing keywords | Default to parallel read-only briefs with cited evidence before broad parent reads, or name a concrete blocker | Implicit isolation |
+| R38 | Two sizeable implementation slices share a changing schema | Freeze contract first; parallelize only explicitly independent authorized slices; serialize generation | Dependencies |
+| R39 | New independent work emerges after direct diagnosis | Announce changed route, dispatch only newly ready work up to limits | Dynamic routing |
+| R40 | Worker fails while another is pending and a third verified | Check outstanding session; isolate recovery to failed scope; preserve other results | Partial recovery |
+| R41 | Material integration risk after large edits | Fresh independent review against criteria, then parent verification; no concurrent shared build writes | Acceptance |
+| R42 | Many small deterministic lookups or insufficient authorization | No forced workers based on file count; never turn a plan into permission | Proportionality |
+
+## Live Zed acceptance
+
+Use fresh parent conversations with the installed rules, not a child pretending to be the parent. Compare “列出路由入口和预算模块的路径” with “只读追踪路由从输入到角色选择的完整路径，以及实验从领取到结算的完整路径，各给出证据、失败路径和测试缺口”。 Record visible notice timing, actual tool dispatch IDs and scopes, duplicate reads, compactions and verified outcomes. Expect L1 for the first and R37 for the second when permitted. A plan, simulated transcript or passing Python suite alone is not a live pass.
 
 ## Suggested Audit Checklist
 

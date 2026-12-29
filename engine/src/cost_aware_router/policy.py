@@ -49,6 +49,14 @@ NUMERIC_CAP_GUARDRAILS = (
     "max_extra_rounds_cap",
 )
 
+# Tunables introduced after v1 that older (otherwise valid) policies may lack.
+# `build_candidate_policy` lets a candidate adopt them even when the baseline
+# predates them; everything else remains an "unknown tunable" error.
+OPTIONAL_TUNABLE_KEYS = (
+    "parallel_phase_planning_enabled",
+    "max_parallel_workers_per_task",
+)
+
 
 class PolicyError(ValueError):
     """Raised when a policy file is malformed or violates frozen guardrails."""
@@ -184,6 +192,24 @@ def validate_policy(policy: Dict[str, Any]) -> List[str]:
     if not isinstance(evo_ratio, (int, float)) or isinstance(evo_ratio, bool) or not (0.0 <= evo_ratio <= 0.5):
         errors.append("tunable.evolution_budget_ratio must be within [0.0, 0.5]")
 
+    # Proactive parallel phase planning knobs (tunable, never safety-relevant: the
+    # non-overlapping / write-authorization / read-only gates live in code, not here).
+    pp_enabled = tunable.get("parallel_phase_planning_enabled", True)
+    if not isinstance(pp_enabled, bool):
+        errors.append("tunable.parallel_phase_planning_enabled must be a boolean")
+
+    max_workers = tunable.get("max_parallel_workers_per_task", guardrails["max_concurrent_subagents_cap"])
+    if (
+        not isinstance(max_workers, int)
+        or isinstance(max_workers, bool)
+        or max_workers < 1
+        or max_workers > guardrails["max_concurrent_subagents_cap"]
+    ):
+        errors.append(
+            "tunable.max_parallel_workers_per_task must be an integer in "
+            "[1, frozen_guardrails.max_concurrent_subagents_cap]"
+        )
+
     for forbidden_tunable in (
         "high_impact_triggers_d1_without_disagreement",
         "high_impact_irreversible_triggers_d2",
@@ -250,7 +276,7 @@ def build_candidate_policy(
         candidate["system_mode"] = system_mode
 
     for key, value in tunable_updates.items():
-        if key not in candidate["tunable"]:
+        if key not in candidate["tunable"] and key not in OPTIONAL_TUNABLE_KEYS:
             raise PolicyError(f"Unknown tunable parameter: {key}")
         candidate["tunable"][key] = copy.deepcopy(value)
 

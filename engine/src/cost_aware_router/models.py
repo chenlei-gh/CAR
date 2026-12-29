@@ -91,7 +91,10 @@ class TaskSpec:
     existing_disagreement: bool = False
     user_requested_deliberation: bool = False
     independent_subtasks: int = 1
-    non_overlapping_writes: bool = True
+    # Tri-state: True = caller explicitly confirmed no overlapping write scope,
+    # False = caller declared overlap, None = undeclared (safe default; parallel
+    # write execution and proactive expansion require an explicit True).
+    non_overlapping_writes: Optional[bool] = None
     side_effect_level: str = "read_only"
     budget_mode: str = "controlled"
     task_budget_usd: Optional[float] = None
@@ -144,6 +147,8 @@ class RoutingDecision:
     voi_assessment: Dict[str, Any] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
     decision_snapshot: Dict[str, Any] = field(default_factory=dict)
+    # Proactive parallel phase plan (empty on Fast Path, where no planning is performed).
+    phase_plan: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

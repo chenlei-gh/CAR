@@ -166,6 +166,8 @@ class TestCapabilitiesAndRouting(unittest.TestCase):
             mode="auto",
             independent_subtasks=3,
             non_overlapping_writes=True,
+            # Executor expansion is only planned for write-authorized tasks.
+            side_effect_level="reversible_write",
         )
         cmp_res = compare_shadow_policies(
             task, base, cand, available_models=["p/claude-1", "p/qwen-1", "p/gpt-1"]

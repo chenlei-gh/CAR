@@ -69,7 +69,10 @@ def _task_from_snapshot_or_row(
             existing_disagreement=bool(td.get("existing_disagreement", False)),
             user_requested_deliberation=bool(td.get("user_requested_deliberation", False)),
             independent_subtasks=int(td.get("independent_subtasks", 1)),
-            non_overlapping_writes=bool(td.get("non_overlapping_writes", True)),
+            # Preserve tri-state: a missing key in old snapshots must not re-enable parallel writes.
+            non_overlapping_writes=(
+                td["non_overlapping_writes"] if isinstance(td.get("non_overlapping_writes"), bool) else None
+            ),
             side_effect_level=str(td.get("side_effect_level", "read_only")),
             budget_mode=str(td.get("budget_mode") or row.get("budget_mode") or "controlled"),
             task_budget_usd=td.get("task_budget_usd", row.get("task_budget_usd")),
@@ -105,7 +108,9 @@ def _task_from_snapshot_or_row(
         existing_disagreement=bool(meta.get("existing_disagreement", False)),
         user_requested_deliberation=bool(meta.get("user_requested_deliberation", False)),
         independent_subtasks=int(meta.get("independent_subtasks", 1)),
-        non_overlapping_writes=bool(meta.get("non_overlapping_writes", True)),
+        non_overlapping_writes=(
+            meta["non_overlapping_writes"] if isinstance(meta.get("non_overlapping_writes"), bool) else None
+        ),
         side_effect_level=str(meta.get("side_effect_level", "read_only")),
         budget_mode=row.get("budget_mode") or "controlled",
         task_budget_usd=row.get("task_budget_usd"),

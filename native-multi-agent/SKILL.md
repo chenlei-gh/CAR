@@ -42,6 +42,14 @@ Handle directly on the current native main agent (0 subagents) when **all** hold
 - A single tool check or edit settles the task.
 - The user did not ask for routing, review, or deliberation.
 
+## Proactive Split & Recovery
+
+- For every large task, explicitly assess splitting. Default to splitting independent work; stay unsplit only for a stated coupling, overhead, risk, or authorization reason.
+- Keep lightweight lookups on L1. Two or more independent deep-research questions default to L3 parallel `read_only` researchers returning concise cited summaries.
+- Fix contracts/interfaces, ownership, and acceptance criteria before parallel implementation; assign disjoint files/resources. The parent integrates and verifies, with independent review according to risk.
+- Set least-privilege access and explicit budget, delegation-depth, and concurrency limits (normally depth **1**, at most **3 concurrent subagents**).
+- After phase changes, stalls, or compaction, preserve verified results and schedule only unfinished or unverified work.
+
 ## Six Reusable Roles (Load Only What Is Needed)
 
 Read only the role file(s) required for the current task from `../agents/`:
