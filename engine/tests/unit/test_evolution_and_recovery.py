@@ -313,6 +313,8 @@ class TestEvolutionAndRecovery(unittest.TestCase):
             self.assertEqual(out_route["deliberation_level"], "D2")
             code_rec, out_rec = self._run_cli(["--data-dir", tmp, "recover"])
             self.assertEqual(code_rec, 0)
+            self.assertEqual(out_rec["data_dir"], str(Path(tmp)))
+            self.assertEqual(out_rec["db_path"], str(Path(tmp) / "ledger.sqlite3"))
             self.assertEqual(out_rec["incomplete_task_count"], 1)
 
     def test_cli_strict_budget_reconcile_shadow_and_policy_gate_e2e(self) -> None:

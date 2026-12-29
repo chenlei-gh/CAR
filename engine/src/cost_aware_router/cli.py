@@ -528,6 +528,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.command == "recover":
             if not paths["db"].exists():
                 out = {
+                    "data_dir": str(paths["root"]),
+                    "db_path": str(paths["db"]),
                     "ledger_exists": False,
                     "ledger_missing": True,
                     "ledger_integrity_ok": False,
@@ -561,6 +563,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "Check the audit error before resuming paid calls."
                     ],
                 }
+            out["data_dir"] = str(paths["root"])
+            out["db_path"] = str(paths["db"])
             out["cli_authoritative_policy_status"] = out["authoritative_policy_status"]
             if out.get("authoritative_policy_error"):
                 out["cli_authoritative_policy_error"] = out["authoritative_policy_error"]

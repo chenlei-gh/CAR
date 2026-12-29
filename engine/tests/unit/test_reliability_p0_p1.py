@@ -2226,6 +2226,8 @@ class TestReliabilityP0P1(unittest.TestCase):
             data_dir = Path(tmp) / "fresh"
             rc, out = _run_cli(["--data-dir", str(data_dir), "recover"])
             self.assertEqual(rc, 0)
+            self.assertEqual(out["data_dir"], str(data_dir))
+            self.assertEqual(out["db_path"], str(data_dir / "ledger.sqlite3"))
             self.assertFalse((data_dir / "ledger.sqlite3").exists())
             self.assertFalse(data_dir.exists())
             self.assertTrue(out["ledger_missing"])
