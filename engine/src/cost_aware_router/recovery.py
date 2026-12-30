@@ -4,21 +4,58 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .ledger import Ledger
 from .policy import PolicyError, load_active_or_fallback, load_policy_file, validate_policy
 
-NON_MODEL_ERRORS = {
-    "network_timeout",
-    "permission_denied",
-    "missing_dependency",
-    "schema_error",
-    "rate_limit",
-    "storage_unavailable",
+# Model-side failures: the chosen model produced a wrong/invalid/unusable result.
+# These are the only kinds that may legitimately count against a model's reliability.
+MODEL_FAILURE_ERRORS = {
+    "context_overflow",
+    "empty_output",
+    "invalid_output",
+    "quality_failure",
+    "provider_error",
+    "model_error",
 }
 
+# Tool/environment-side failures: infrastructure, schema, authorization, or local
+# tooling broke. Escalating to a larger model can never fix these.
+TOOL_ENV_FAILURE_ERRORS = {
+    "tool_failure",
+    "schema_error",
+    "missing_dependency",
+    "permission_denied",
+    "storage_unavailable",
+    "network_timeout",
+    "rate_limit",
+}
+
+# Backwards-compatible alias: the old name only ever described non-model errors.
+NON_MODEL_ERRORS = TOOL_ENV_FAILURE_ERRORS
+
 UNCERTAIN_BILLING_ERRORS = {"network_timeout", "connection_reset", "unknown_response"}
+
+
+def classify_error_source(error_kind: Optional[str]) -> str:
+    """Attribute a failure to the side that caused it.
+
+    Returns one of ``'model'`` | ``'tool_env'`` | ``'billing_uncertain'`` | ``'unclassified'``.
+
+    Billing-uncertain kinds are checked first: a network timeout may have been billed
+    upstream, so it must be reconciled before being treated as a plain environment error.
+    """
+    if not isinstance(error_kind, str) or not error_kind:
+        return "unclassified"
+    kind = error_kind.strip()
+    if kind in UNCERTAIN_BILLING_ERRORS:
+        return "billing_uncertain"
+    if kind in MODEL_FAILURE_ERRORS:
+        return "model"
+    if kind in TOOL_ENV_FAILURE_ERRORS:
+        return "tool_env"
+    return "unclassified"
 
 
 def make_idempotency_key(
@@ -49,9 +86,11 @@ def classify_failure_action(
     is_external_write: bool = False,
 ) -> Dict[str, Any]:
     """Recommend safe local recovery without blindly retrying or upgrading models."""
+    failure_source = classify_error_source(error_kind)
     if error_kind in UNCERTAIN_BILLING_ERRORS:
         return {
             "error_kind": error_kind,
+            "failure_source": failure_source,
             "escalate_model": False,
             "auto_retry_allowed": False,
             "reservation_action": "hold_reservation_pending_reconciliation",
@@ -64,6 +103,7 @@ def classify_failure_action(
     if error_kind == "storage_unavailable":
         return {
             "error_kind": error_kind,
+            "failure_source": failure_source,
             "escalate_model": False,
             "auto_retry_allowed": False,
             "reservation_action": "hold_reservation_pending_reconciliation",
@@ -74,9 +114,30 @@ def classify_failure_action(
             ),
         }
 
+    if error_kind == "tool_failure":
+        # A tool call failed (bad arguments, wrong tool, upstream tool error). The model
+        # choice is not the cause, so never escalate; retry only if the operation is
+        # idempotent, otherwise the external side effect may already have happened.
+        return {
+            "error_kind": error_kind,
+            "failure_source": failure_source,
+            "escalate_model": False,
+            "auto_retry_allowed": not is_external_write,
+            "reservation_action": "release_full_reservation" if not is_external_write else "hold_reservation_pending_reconciliation",
+            "action": (
+                "Fix the tool invocation, parameters, or tool environment directly; "
+                "retry only if the operation is idempotent, otherwise verify the external "
+                "side effect first. Upgrading models does not solve tool failures."
+                if is_external_write
+                else "Fix the tool invocation, parameters, or tool environment directly; "
+                "an idempotent call may be retried as-is. Upgrading models does not solve tool failures."
+            ),
+        }
+
     if error_kind in ("permission_denied", "missing_dependency", "schema_error"):
         return {
             "error_kind": error_kind,
+            "failure_source": failure_source,
             "escalate_model": False,
             "auto_retry_allowed": False,
             "reservation_action": "release_full_reservation" if not is_external_write else "hold_reservation_pending_reconciliation",
@@ -89,6 +150,7 @@ def classify_failure_action(
     if error_kind == "rate_limit":
         return {
             "error_kind": error_kind,
+            "failure_source": failure_source,
             "escalate_model": False,
             "auto_retry_allowed": True,
             "reservation_action": "release_full_reservation",
@@ -98,6 +160,7 @@ def classify_failure_action(
     if error_kind == "protocol_violation":
         return {
             "error_kind": error_kind,
+            "failure_source": failure_source,
             "escalate_model": False,
             "auto_retry_allowed": True,
             "reservation_action": "keep_settled_cost",
@@ -107,6 +170,7 @@ def classify_failure_action(
     if error_kind == "all_models_unavailable":
         return {
             "error_kind": error_kind,
+            "failure_source": failure_source,
             "escalate_model": False,
             "auto_retry_allowed": False,
             "reservation_action": "hold_reservation_pending_reconciliation",
@@ -115,6 +179,7 @@ def classify_failure_action(
 
     return {
         "error_kind": error_kind,
+        "failure_source": failure_source,
         "escalate_model": False,
         "auto_retry_allowed": False,
         "reservation_action": "hold_reservation_pending_reconciliation",
@@ -143,6 +208,101 @@ _EXPERIMENT_ACTIONS = {
     "cost_unknown": "Provide a reliable cost estimate before execution.",
     "budget_blocked": "Review available budget before resuming; reservation was denied.",
 }
+
+# `reservation_class` values reported in reservation_actions. Only `orphaned_unlinked`
+# has no call_id at all and can be suggested for $0 release; dangling/terminal calls
+# require reconciling against upstream billing or the recorded call row.
+ORPHANED_RESERVATION_CLASS = "orphaned_unlinked"
+_ORPHANED_RESERVATION_CLASSES = (
+    ORPHANED_RESERVATION_CLASS,
+    "orphaned_missing_call",
+    "orphaned_terminal_call",
+)
+_IN_PROGRESS_RESERVATION_CLASSES = ("in_progress_linked", "held_pending")
+
+
+def _classify_held_reservation(row: Dict[str, Any]) -> str:
+    """Triage a held reservation as orphaned vs in-progress.
+
+    An explicit ``reservation_class`` on the row wins when present; otherwise fall back to
+    whether the reservation is linked to a call (``call_id``) and its status. A reservation
+    with no ``call_id`` was never attached to a paid call and is therefore orphaned.
+    """
+    explicit = row.get("reservation_class")
+    if isinstance(explicit, str) and explicit:
+        explicit = explicit.strip()
+        if explicit in ("orphaned", ORPHANED_RESERVATION_CLASS):
+            return ORPHANED_RESERVATION_CLASS
+        if explicit in ("orphaned_missing_call", "orphaned_terminal_call"):
+            return explicit
+        if explicit in ("in_progress", "in_progress_linked"):
+            return "in_progress_linked"
+        if explicit == "held_pending":
+            return "held_pending"
+    if not row.get("call_id"):
+        return ORPHANED_RESERVATION_CLASS
+    if row.get("status") == "in_flight":
+        return "in_progress_linked"
+    return "held_pending"
+
+
+def _build_reservation_actions(held: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int, int]:
+    """Return (reservation_actions, orphaned_count, in_progress_count) for held reservations.
+
+    Never includes payload or result data; only identifiers, status, and a suggested fix.
+    """
+    actions: List[Dict[str, Any]] = []
+    orphaned_count = 0
+    in_progress_count = 0
+    for row in held:
+        reservation_class = _classify_held_reservation(row)
+        reservation_id = row.get("reservation_id")
+        task_id = row.get("task_id")
+        call_id = row.get("call_id")
+        if reservation_class == ORPHANED_RESERVATION_CLASS:
+            orphaned_count += 1
+            suggested_action = "release_orphaned_reservation"
+            suggested_command = (
+                f"car budget resolve --reservation-id {reservation_id} --status rejected_before_send"
+            )
+            hint = f"Task {task_id!r} has no linked call; release the reservation."
+            if call_id:
+                hint = f"Task {task_id!r} / call {call_id!r} is flagged orphaned; release the reservation."
+        elif reservation_class == "orphaned_missing_call":
+            orphaned_count += 1
+            suggested_action = "verify_upstream_then_release_or_settle"
+            suggested_command = None
+            hint = (
+                f"Task {task_id!r} / call {call_id!r} has no matching row in calls; verify whether "
+                "the call was sent or billed upstream before releasing or settling."
+            )
+        elif reservation_class == "orphaned_terminal_call":
+            orphaned_count += 1
+            suggested_action = "reconcile_with_terminal_call"
+            suggested_command = None
+            hint = (
+                f"Task {task_id!r} / call {call_id!r} is already in terminal state "
+                f"{row.get('call_state')!r}; settle or reconcile the reservation against the recorded call."
+            )
+        else:
+            in_progress_count += 1
+            suggested_action = "verify_upstream_then_settle_or_hold"
+            suggested_command = None
+            hint = (
+                f"Task {task_id!r} / call {call_id!r} may have been billed upstream; verify the upstream "
+                "bill and call status before resolving it as settled or held."
+            )
+        actions.append({
+            "reservation_id": reservation_id,
+            "task_id": task_id,
+            "call_id": call_id,
+            "status": row.get("status"),
+            "reservation_class": reservation_class,
+            "suggested_action": suggested_action,
+            "suggested_command": suggested_command,
+            "hint": hint,
+        })
+    return actions, orphaned_count, in_progress_count
 
 
 def _inspect_snapshot(
@@ -262,6 +422,17 @@ def _inspect_snapshot(
         recommendations.append(
             f"{len(held)} budget reservation(s) remain in-flight or pending reconciliation; confirm settlement before releasing."
         )
+    reservation_actions, orphaned_count, in_progress_count = _build_reservation_actions(held)
+    if orphaned_count:
+        recommendations.append(
+            f"{orphaned_count} orphaned reservation(s) are not linked to any call; release unlinked ones with "
+            "'car budget resolve --reservation-id <id> --status rejected_before_send'."
+        )
+    if in_progress_count:
+        recommendations.append(
+            f"{in_progress_count} in-progress reservation(s) are linked to a call; verify the upstream "
+            "bill and call status before resolving them as settled or held."
+        )
     if incomplete:
         recommendations.append(
             f"{len(incomplete)} task(s) are open or pending_verification; verify outcome before closing or counting toward stats."
@@ -314,6 +485,9 @@ def _inspect_snapshot(
         "incomplete_tasks": incomplete,
         "held_reservation_count": len(held),
         "held_reservations": held,
+        "orphaned_count": orphaned_count,
+        "in_progress_count": in_progress_count,
+        "reservation_actions": reservation_actions,
         "experiment_attention_items": items,
         "experiment_balance_mismatch_run_ids": mismatches,
         "recommendations": recommendations,

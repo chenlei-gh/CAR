@@ -607,6 +607,44 @@ def anonymize_proposals(proposals: Sequence[Dict[str, Any]]) -> List[Dict[str, A
     return anonymized
 
 
+def validate_subtasks_proposal(subtasks: Any) -> List[str]:
+    """Return lightweight schema errors for a proposed subtask list.
+
+    This helper is for parent-agent review only; it does not change Phase 1/3
+    payload requirements. Subtask IDs are optional, but provided IDs must be
+    non-empty strings and unique after trimming whitespace.
+    """
+    if not isinstance(subtasks, list) or not subtasks:
+        return ["subtasks must be a non-empty list."]
+
+    errors: List[str] = []
+    seen_ids: Set[str] = set()
+    for index, subtask in enumerate(subtasks):
+        prefix = f"subtasks[{index}]"
+        if not isinstance(subtask, dict):
+            errors.append(f"{prefix} must be a dict.")
+            continue
+
+        for field_name in ("goal", "scope"):
+            value = subtask.get(field_name)
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f"{prefix}.{field_name} must be a non-empty string.")
+
+        if "id" not in subtask:
+            continue
+        subtask_id = subtask.get("id")
+        if not isinstance(subtask_id, str) or not subtask_id.strip():
+            errors.append(f"{prefix}.id must be a non-empty string when provided.")
+            continue
+        normalized_id = subtask_id.strip()
+        if normalized_id in seen_ids:
+            errors.append(f"{prefix}.id duplicates '{normalized_id}'.")
+        else:
+            seen_ids.add(normalized_id)
+
+    return errors
+
+
 def evaluate_action_convergence(
     proposals: Sequence[Dict[str, Any]],
     allow_short_circuit: bool = True,
@@ -822,6 +860,8 @@ def classify_disagreement(proposals: Sequence[Dict[str, Any]]) -> Dict[str, Any]
                 str(p.get("recommended_option") or "").strip() for p in proposals if p.get("recommended_option")
             ],
             "reasons": ["Fewer than two proposals provided."],
+            "classification_source": "insufficient_proposals",
+            "needs_semantic_review": False,
         }
 
     raw_options = [str(p.get("recommended_option") or "").strip() for p in proposals]
@@ -837,28 +877,48 @@ def classify_disagreement(proposals: Sequence[Dict[str, Any]]) -> Dict[str, Any]
             "requires_cross_examination": False,
             "distinct_options": sorted(set(raw_options)),
             "reasons": ["All proposals independently converged on the same recommended option."],
+            "classification_source": "independent_convergence",
+            "needs_semantic_review": False,
         }
 
-    # Check explicit hints first if present
-    explicit_hints = {
-        str(p.get("disagreement_hint") or "").strip().lower()
-        for p in proposals
-        if p.get("disagreement_hint")
+    # 1. Explicit AI annotations outrank all deterministic and heuristic classifiers.
+    hint_routing: Dict[str, Tuple[str, Dict[str, Any]]] = {
+        "factual": ("run_tool_verification_first", {"requires_tool_verification": True}),
+        "assumption": (
+            "anonymous_cross_examination_on_assumptions",
+            {"requires_cross_examination": True},
+        ),
+        "design_tradeoff": (
+            "anonymous_cross_examination_and_arbitrate",
+            {"requires_cross_examination": True},
+        ),
+        "goal_or_risk_preference": ("escalate_to_user_decision", {"escalate_to_user": True}),
+        "fake_disagreement": ("execute_shared_first_step_and_preserve_dissent", {}),
     }
-    if "goal_or_risk_preference" in explicit_hints or "preference" in explicit_hints:
+    hint_aliases = {"preference": "goal_or_risk_preference"}
+    explicit_hints: List[str] = []
+    for prop in proposals:
+        raw_hint = str(prop.get("disagreement_hint") or "").strip().lower()
+        hint = hint_aliases.get(raw_hint, raw_hint)
+        if hint in hint_routing:
+            explicit_hints.append(hint)
+    if explicit_hints:
+        hinted_type = explicit_hints[0]
+        action, flags = hint_routing[hinted_type]
         return _disagreement_result(
-            "goal_or_risk_preference",
-            "escalate_to_user_decision",
+            hinted_type,
+            action,
             raw_options,
-            ["Proposal explicitly flagged a goal or risk-preference conflict."],
-            escalate_to_user=True,
+            [f"Proposal explicitly flagged disagreement as '{hinted_type}'."],
+            classification_source="explicit_ai_hint",
+            **flags,
         )
 
-    # 1. Check factual / evidence conflict (same origin_id with opposing stances or tool-verifiable conflict)
+    # 2. Check factual / evidence conflict (same origin_id with opposing stances or tool-verifiable conflict)
     stances_by_origin: Dict[str, Set[str]] = {}
     tool_verifiable_flagged = False
     for prop in proposals:
-        if prop.get("verifiable_by_tool") is True or "factual" in explicit_hints:
+        if prop.get("verifiable_by_tool") is True:
             tool_verifiable_flagged = True
         for ev in prop.get("evidence") or []:
             if isinstance(ev, dict):
@@ -880,10 +940,22 @@ def classify_disagreement(proposals: Sequence[Dict[str, Any]]) -> Dict[str, Any]
             "run_tool_verification_first",
             raw_options,
             reasons,
+            classification_source="evidence_conflict",
             requires_tool_verification=True,
         )
 
-    # 2. Check goal / risk preference conflict markers
+    # 3. Check fake disagreement before keyword heuristics can lock the route.
+    action_eval = evaluate_action_convergence(proposals, allow_short_circuit=True)
+    if action_eval.action_converged and action_eval.basis == "action_convergence_deferred_strategic_dissent":
+        return _disagreement_result(
+            "fake_disagreement",
+            "execute_shared_first_step_and_preserve_dissent",
+            raw_options,
+            ["Strategic wording differs, but all proposals agree on the exact same safe, reversible first step."],
+            classification_source="action_convergence",
+        )
+
+    # 4. Goal/risk keywords are only heuristic markers, never conclusive semantic proof.
     combined_text = " ".join(
         " ".join(
             [
@@ -900,21 +972,16 @@ def classify_disagreement(proposals: Sequence[Dict[str, Any]]) -> Dict[str, Any]
             "goal_or_risk_preference",
             "escalate_to_user_decision",
             raw_options,
-            [f"Goal/risk-preference markers detected: {', '.join(matched_goal[:3])}."],
+            [
+                f"Goal/risk-preference markers detected: {', '.join(matched_goal[:3])}.",
+                "Keyword-marker heuristic only; AI semantic review is recommended instead of a hard lock.",
+            ],
+            classification_source="keyword_marker_heuristic",
             escalate_to_user=True,
+            needs_semantic_review=True,
         )
 
-    # 3. Check fake disagreement (identical safe reversible first step)
-    action_eval = evaluate_action_convergence(proposals, allow_short_circuit=True)
-    if action_eval.action_converged and action_eval.basis == "action_convergence_deferred_strategic_dissent":
-        return _disagreement_result(
-            "fake_disagreement",
-            "execute_shared_first_step_and_preserve_dissent",
-            raw_options,
-            ["Strategic wording differs, but all proposals agree on the exact same safe, reversible first step."],
-        )
-
-    # 4. Check divergent assumptions across proposals
+    # 5. Check divergent assumptions across proposals.
     assumption_sets: List[Set[str]] = []
     for prop in proposals:
         aset = {
@@ -928,21 +995,23 @@ def classify_disagreement(proposals: Sequence[Dict[str, Any]]) -> Dict[str, Any]
         union_all = set().union(*assumption_sets)
         inter_all = set.intersection(*assumption_sets)
         jaccard = (len(inter_all) / len(union_all)) if union_all else 1.0
-        if jaccard < 0.25 or "assumption" in explicit_hints:
+        if jaccard < 0.25:
             return _disagreement_result(
                 "assumption",
                 "anonymous_cross_examination_on_assumptions",
                 raw_options,
                 [f"Low assumption overlap across proposals (Jaccard={jaccard:.2f}); verify premises first."],
+                classification_source="assumption_overlap",
                 requires_cross_examination=True,
             )
 
-    # 5. Default: design tradeoff
+    # 6. Default: design tradeoff.
     return _disagreement_result(
         "design_tradeoff",
         "anonymous_cross_examination_and_arbitrate",
         raw_options,
         ["Competing engineering trade-offs under comparable premises; proceed to anonymous cross-examination."],
+        classification_source="default_tradeoff",
         requires_cross_examination=True,
     )
 
@@ -952,9 +1021,11 @@ def _disagreement_result(
     action: str,
     raw_options: List[str],
     reasons: List[str],
+    classification_source: str,
     escalate_to_user: bool = False,
     requires_tool_verification: bool = False,
     requires_cross_examination: bool = False,
+    needs_semantic_review: bool = False,
 ) -> Dict[str, Any]:
     if dtype not in DISAGREEMENT_TYPES:
         dtype = "design_tradeoff"
@@ -966,6 +1037,8 @@ def _disagreement_result(
         "requires_cross_examination": requires_cross_examination,
         "distinct_options": sorted({o for o in raw_options if o}),
         "reasons": reasons,
+        "classification_source": classification_source,
+        "needs_semantic_review": needs_semantic_review,
     }
 
 
@@ -1461,7 +1534,7 @@ def workflow_submit(
             p2_submission = (doc.get("submissions") or {}).get("phase2") or {}
             p2_conv = p2_submission.get("action_convergence")
             if isinstance(p2_conv, dict) and p2_conv.get("action_converged") is False:
-                method = _validate_non_empty_str_field(
+                _validate_non_empty_str_field(
                     data.get("verification_method"),
                     field_label="tool_verify verification_method",
                 )

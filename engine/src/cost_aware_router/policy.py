@@ -5,7 +5,9 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -86,16 +88,72 @@ def load_policy_file(path: Path) -> Dict[str, Any]:
     return policy
 
 
+def _fsync_parent_dir(path: Path) -> None:
+    """Best-effort directory fsync so a rename survives a power loss.
+
+    Some platforms/filesystems (e.g. Windows, some network mounts) reject fsync on
+    directory handles; that must never turn a completed atomic write into a failure.
+    """
+    try:
+        dir_fd = os.open(str(path.parent), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` atomically: unique temp file, flush+fsync, os.replace, dir fsync.
+
+    The temp file lives in the destination directory (same filesystem, required for
+    os.replace) and is removed on any failure, so a crashed write never leaves
+    ``*.tmp`` debris or a partially written policy behind.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    _fsync_parent_dir(path)
+
+
 def save_policy_file(policy: Dict[str, Any], path: Path) -> None:
     errors = validate_policy(policy)
     if errors:
         raise PolicyError("Refusing to save invalid policy: " + "; ".join(errors))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    with tmp_path.open("w", encoding="utf-8") as fh:
-        json.dump(policy, fh, indent=2, ensure_ascii=False, sort_keys=False)
-        fh.write("\n")
-    tmp_path.replace(path)
+    payload = json.dumps(policy, indent=2, ensure_ascii=False, sort_keys=False) + "\n"
+    _atomic_write_bytes(Path(path), payload.encode("utf-8"))
+
+
+def restore_policy_file_bytes(path: Path, prev_bytes: Optional[bytes]) -> None:
+    """Compensating write used after a failed policy activation/rollback.
+
+    Restores ``path`` to the exact bytes captured before the attempted change. When
+    ``prev_bytes`` is None the file did not exist before and is safely removed
+    (``missing_ok``). Uses the same unique-temp + fsync + ``os.replace`` sequence as
+    ``save_policy_file`` so a restore can itself never leave a torn file.
+    """
+    path = Path(path)
+    if prev_bytes is None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    _atomic_write_bytes(path, prev_bytes)
 
 
 def validate_policy(policy: Dict[str, Any]) -> List[str]:

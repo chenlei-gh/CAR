@@ -178,9 +178,23 @@ def evaluate_collaboration_voi(
             }
         )
 
+    if recommended in ("A", "B"):
+        aligned_deliberation_level = "D0"
+    elif recommended == "C":
+        aligned_deliberation_level = "D1"
+    elif task.task_class == "high_impact_decision" and task.existing_disagreement:
+        aligned_deliberation_level = "D3"
+    else:
+        aligned_deliberation_level = "D2"
+
     return {
         "recommended_scheme": recommended,
         "recommended_scheme_name": COLLABORATION_SCHEMES[recommended]["name"],
+        "aligned_deliberation_level": aligned_deliberation_level,
+        "alignment_note": (
+            "Scheme A/B map to D0, C to D1, and D/E to D2 (D3 for high-impact decisions "
+            "with existing disagreement); Scheme E still requires explicit human approval."
+        ),
         "voi_rating": voi_rating,
         "model_uncertainty": uncertainty_level,
         "override_by_safety_guardrail": guardrail_override,

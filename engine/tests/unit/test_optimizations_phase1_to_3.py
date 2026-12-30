@@ -331,7 +331,7 @@ class TestOptimizationsPhase1To3(unittest.TestCase):
             self.assertFalse(out["execution_allowed"])
             self.assertTrue(out["requires_authorization"])
             self.assertEqual(out["selected_models"], [])
-            self.assertEqual(out["proposed_models"], ["p/claude-a", "p/qwen-b"])
+            self.assertEqual(set(out["proposed_models"]), {"p/claude-a", "p/qwen-b"})
 
     def test_estimated_vs_actual_cost_separation_in_snapshot_and_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

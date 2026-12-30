@@ -532,7 +532,6 @@ class ExperimentRunner:
         if not run:
             raise KeyError(f"Unknown experiment run_id: {run_id}")
 
-        budget_usd = run.get("budget_usd")
         self.ledger.update_experiment_run(run_id, status="running")
         items = self.ledger.list_experiment_items(run_id)
         budget_exhausted = False

@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .ledger import Ledger
+from .recovery import TOOL_ENV_FAILURE_ERRORS
 from .statistics import (
     beta_posterior,
     cvar,
@@ -109,8 +110,10 @@ def build_capability_profiles(
         )
 
         error_calls = [c for c in model_calls if c["error_kind"] is not None]
+        # Single source of truth with recovery.py: tool/environment failures (including
+        # tool_failure) are excluded from model reliability accounting.
         non_model_env_errors = [
-            c for c in error_calls if c["error_kind"] in ("network_timeout", "permission_denied", "missing_dependency")
+            c for c in error_calls if c["error_kind"] in TOOL_ENV_FAILURE_ERRORS
         ]
 
         # Stage-level attributed reliability (only trusted verification)

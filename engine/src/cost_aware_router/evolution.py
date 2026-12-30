@@ -11,12 +11,13 @@ Hard boundaries:
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
 import copy
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from .budget import compute_evolution_budget_allowance
 from .evaluation import TRUSTED_VERIFICATION_TYPES, compute_metrics
@@ -28,11 +29,13 @@ from .policy import (
     build_candidate_policy,
     check_candidate_against_baseline,
     load_policy_file,
+    restore_policy_file_bytes,
     save_policy_file,
     validate_model_tiers,
     validate_policy,
     validate_pricing,
 )
+from .recovery import TOOL_ENV_FAILURE_ERRORS, classify_error_source
 from .statistics import is_finite_number, non_inferiority_proportion_test
 
 
@@ -85,17 +88,45 @@ def diagnose_ledger(
         })
 
     error_counts = Counter(c["error_kind"] for c in calls if c.get("error_kind"))
-    env_errors = {
-        k: v for k, v in error_counts.items()
-        if k in ("network_timeout", "permission_denied", "missing_dependency", "schema_error")
+    # Attribute every failure to its source. Model failures are the model's fault;
+    # tool/env failures must never be used as evidence to escalate or demote a model.
+    failure_source_counts = Counter(classify_error_source(c.get("error_kind")) for c in calls if c.get("error_kind"))
+    model_failures = {
+        k: v for k, v in error_counts.items() if classify_error_source(k) == "model"
     }
-    if env_errors:
+    if model_failures:
+        findings.append({
+            "kind": "model_failures_present",
+            "count": sum(model_failures.values()),
+            "breakdown": dict(model_failures),
+            "suggested_action": (
+                "Review model-attributed failures (invalid/empty output, context overflow); "
+                "consider routing or prompt fixes for the affected models."
+            ),
+        })
+    # "Non-model" is the complement of model-attributed failures. Billing-uncertain kinds
+    # (e.g. network_timeout) are included here for compatibility with the historical
+    # `non_model_failures_present` finding, and additionally counted separately below.
+    non_model_failures = {
+        k: v for k, v in error_counts.items()
+        if k not in model_failures and classify_error_source(k) != "unclassified"
+    }
+    if non_model_failures:
         findings.append({
             "kind": "non_model_failures_present",
-            "count": sum(env_errors.values()),
-            "breakdown": dict(env_errors),
-            "suggested_action": "Do not escalate models for infrastructure, schema, or permission errors.",
+            "count": sum(non_model_failures.values()),
+            "breakdown": dict(non_model_failures),
+            "suggested_action": (
+                "Do not escalate models for infrastructure, tool, schema, permission, or "
+                "billing-uncertain errors; reconcile uncertain charges before retrying."
+            ),
         })
+    tool_env_failures = {
+        k: v for k, v in error_counts.items() if classify_error_source(k) == "tool_env"
+    }
+    billing_uncertain_failures = {
+        k: v for k, v in error_counts.items() if classify_error_source(k) == "billing_uncertain"
+    }
 
     rework_tasks = [t for t in tasks if t.get("rework_required") == 1]
     if rework_tasks:
@@ -128,6 +159,18 @@ def diagnose_ledger(
         "evolution_budget_ratio": evo_ratio,
         "observed_production_cost_usd": observed_prod_cost,
         "evolution_budget_allowance_usd": evolution_allowance,
+        "model_failures": {
+            "count": sum(model_failures.values()),
+            "breakdown": dict(model_failures),
+        },
+        "tool_env_failures": {
+            "count": sum(tool_env_failures.values()),
+            "breakdown": dict(tool_env_failures),
+        },
+        "billing_uncertain_failures": int(sum(billing_uncertain_failures.values())),
+        "billing_uncertain_breakdown": dict(billing_uncertain_failures),
+        "unclassified_failures": int(failure_source_counts.get("unclassified", 0)),
+        "non_model_failures_present": bool(non_model_failures),
         "findings": findings,
         "ready_for_automatic_policy_proposal": trusted_count >= min_evo_samples,
     }
@@ -517,14 +560,19 @@ def activate_policy(
     cooldown_hours: Optional[float] = None,
     force_cooldown_override: bool = False,
 ) -> Dict[str, Any]:
-    """Activate a gated/validated policy version and archive a snapshot for rollback."""
-    active_written = False
-    snapshot_written = False
+    """Activate a gated/validated policy version and archive a snapshot for rollback.
+
+    File compensation wraps the *entire* ``ledger.transaction()`` block: the SQLite
+    COMMIT runs when the ``with`` exits, so a COMMIT failure must also restore the
+    active policy and snapshot files that were written inside the transaction.
+    """
     snapshot_path = snapshots_dir / f"policy_{version}.json"
     prev_active_bytes: Optional[bytes] = None
     prev_snapshot_bytes: Optional[bytes] = None
-    with ledger.transaction():
-        try:
+    prev_captured = False
+    policy: Dict[str, Any]
+    try:
+        with ledger.transaction():
             entry = ledger.get_policy_version(version)
             if not entry:
                 raise PolicyError(f"Unknown policy version: {version}")
@@ -587,9 +635,9 @@ def activate_policy(
             policy["status"] = "active"
             prev_active_bytes = active_path.read_bytes() if active_path.exists() else None
             prev_snapshot_bytes = snapshot_path.read_bytes() if snapshot_path.exists() else None
+            prev_captured = True
 
             save_policy_file(policy, snapshot_path)
-            snapshot_written = True
             ledger.save_policy_version(
                 version=version,
                 parent_version=policy.get("parent_version"),
@@ -605,21 +653,13 @@ def activate_policy(
                 payload={"version": version, "previous_version": prev_active_version},
             )
             save_policy_file(policy, active_path)
-            active_written = True
-        except Exception:
-            # Restore files while still holding the SQLite BEGIN IMMEDIATE write lock
-            # so no concurrent writer can commit a newer version before restoration runs.
-            if active_written or (active_path.exists() and prev_active_bytes is not None and active_path.read_bytes() != prev_active_bytes):
-                if prev_active_bytes is not None:
-                    active_path.write_bytes(prev_active_bytes)
-                elif active_path.exists():
-                    active_path.unlink()
-            if snapshot_written:
-                if prev_snapshot_bytes is not None:
-                    snapshot_path.write_bytes(prev_snapshot_bytes)
-                elif snapshot_path.exists():
-                    snapshot_path.unlink()
-            raise
+    except BaseException:
+        # SQLite has already been rolled back by ledger.transaction(); restore the files
+        # to the exact bytes captured before the first write so disk and ledger agree.
+        if prev_captured:
+            restore_policy_file_bytes(active_path, prev_active_bytes)
+            restore_policy_file_bytes(snapshot_path, prev_snapshot_bytes)
+        raise
     return policy
 
 
@@ -631,14 +671,18 @@ def rollback_policy(
     snapshots_dir: Path,
     reason: str,
 ) -> Dict[str, Any]:
-    """Roll active policy back to a previously validated version."""
+    """Roll active policy back to a previously validated version.
+
+    File compensation wraps the entire ``ledger.transaction()`` block so a SQLite
+    COMMIT failure also restores the active policy and snapshot files.
+    """
     snapshot_path = snapshots_dir / f"policy_{target_version}.json"
     prev_active_bytes: Optional[bytes] = None
     prev_snapshot_bytes: Optional[bytes] = None
-    snapshot_written = False
-    active_written = False
-    with ledger.transaction():
-        try:
+    prev_captured = False
+    restored: Dict[str, Any]
+    try:
+        with ledger.transaction():
             target = ledger.get_policy_version(target_version)
             if not target:
                 raise PolicyError(f"Rollback target version not found: {target_version}")
@@ -651,9 +695,9 @@ def rollback_policy(
             restored["status"] = "active"
             prev_active_bytes = active_path.read_bytes() if active_path.exists() else None
             prev_snapshot_bytes = snapshot_path.read_bytes() if snapshot_path.exists() else None
+            prev_captured = True
 
             save_policy_file(restored, snapshot_path)
-            snapshot_written = True
             if current:
                 current["policy"]["status"] = "rolled_back"
                 ledger.save_policy_version(
@@ -679,19 +723,11 @@ def rollback_policy(
                 payload={"from_version": from_version, "target_version": target_version},
             )
             save_policy_file(restored, active_path)
-            active_written = True
-        except Exception:
-            if active_written or (active_path.exists() and prev_active_bytes is not None and active_path.read_bytes() != prev_active_bytes):
-                if prev_active_bytes is not None:
-                    active_path.write_bytes(prev_active_bytes)
-                elif active_path.exists():
-                    active_path.unlink()
-            if snapshot_written:
-                if prev_snapshot_bytes is not None:
-                    snapshot_path.write_bytes(prev_snapshot_bytes)
-                elif snapshot_path.exists():
-                    snapshot_path.unlink()
-            raise
+    except BaseException:
+        if prev_captured:
+            restore_policy_file_bytes(active_path, prev_active_bytes)
+            restore_policy_file_bytes(snapshot_path, prev_snapshot_bytes)
+        raise
     return restored
 
 
@@ -747,6 +783,63 @@ def _load_authoritative_for_operator_update(
     return current, prev_version
 
 
+class _OperatorFileSnapshot(NamedTuple):
+    """Bytes captured before an operator policy update touched any file.
+
+    ``prev_captured`` is False until every ``prev_*`` field has been read, so a failure
+    before that point never "restores" (i.e. deletes) a file that was never touched.
+    """
+
+    prev_active_bytes: Optional[bytes]
+    prev_snapshot_bytes: Optional[bytes]
+    prev_parent_snapshot_bytes: Optional[bytes]
+    parent_snapshot_path: Optional[Path]
+    parent_snapshot_written: bool
+    prev_captured: bool
+
+
+_UNCAPTURED_SNAPSHOT = _OperatorFileSnapshot(None, None, None, None, False, False)
+
+
+def _restore_operator_policy_files(
+    active_path: Path,
+    snapshot_path: Path,
+    snap: _OperatorFileSnapshot,
+) -> None:
+    """Compensate on-disk files after a failed operator policy update.
+
+    Mirrors the SQLite rollback already performed by ``ledger.transaction()`` so the
+    active policy copy and snapshots never disagree with the authoritative ledger.
+    """
+    if not snap.prev_captured:
+        return
+    restore_policy_file_bytes(active_path, snap.prev_active_bytes)
+    restore_policy_file_bytes(snapshot_path, snap.prev_snapshot_bytes)
+    if snap.parent_snapshot_written and snap.parent_snapshot_path is not None:
+        restore_policy_file_bytes(snap.parent_snapshot_path, snap.prev_parent_snapshot_bytes)
+
+
+@contextlib.contextmanager
+def _operator_policy_transaction(
+    ledger: Ledger,
+    active_path: Path,
+    snapshot_path: Path,
+) -> Iterator[List[_OperatorFileSnapshot]]:
+    """``ledger.transaction()`` whose file compensation spans the SQLite COMMIT.
+
+    Yields a one-element list the body fills with the snapshot returned by
+    ``_commit_operator_policy_version``. If anything raises — including the COMMIT
+    executed when the inner ``with`` exits — the files are restored to that snapshot.
+    """
+    snap_box: List[_OperatorFileSnapshot] = [_UNCAPTURED_SNAPSHOT]
+    try:
+        with ledger.transaction():
+            yield snap_box
+    except BaseException:
+        _restore_operator_policy_files(active_path, snapshot_path, snap_box[0])
+        raise
+
+
 def _commit_operator_policy_version(
     ledger: Ledger,
     *,
@@ -760,38 +853,50 @@ def _commit_operator_policy_version(
     audit_event_type: str,
     audit_detail: str,
     audit_payload: Dict[str, Any],
-) -> None:
-    """Persist a validated operator policy update with snapshots, supersede, audit, and rollback."""
-    prev_active_bytes: Optional[bytes] = None
-    prev_snapshot_bytes: Optional[bytes] = None
-    prev_parent_snapshot_bytes: Optional[bytes] = None
-    snapshot_written = False
-    parent_snapshot_written = False
-    active_written = False
+) -> _OperatorFileSnapshot:
+    """Persist a validated operator policy update with snapshots, supersede, audit, and rollback.
+
+    Must be called inside the caller's ``ledger.transaction()``. On an internal failure
+    the files already written are restored before re-raising. On success the pre-write
+    file snapshot is returned so the caller can restore files if the SQLite COMMIT itself
+    fails; the caller owns that compensation because the COMMIT runs when its ``with`` exits.
+    """
     parent_snapshot_path: Optional[Path] = None
+    snap = _UNCAPTURED_SNAPSHOT
+
+    policy_errors = validate_policy(updated)
+    if policy_errors:
+        raise PolicyError("Updated policy failed validation: " + "; ".join(policy_errors))
+
+    prev_active_bytes: Optional[bytes] = active_path.read_bytes() if active_path.exists() else None
+    prev_snapshot_bytes: Optional[bytes] = snapshot_path.read_bytes() if snapshot_path.exists() else None
 
     try:
-        policy_errors = validate_policy(updated)
-        if policy_errors:
-            raise PolicyError("Updated policy failed validation: " + "; ".join(policy_errors))
+        parent_snapshot_path = _resolve_snapshot_path(snapshots_dir, prev_version)
+    except PolicyError as exc:
+        parent_snapshot_path = None
+        ledger.log_audit(
+            event_type="policy_parent_snapshot_skipped",
+            severity="warning",
+            detail=f"Skipped parent snapshot for legacy active version '{prev_version}': {exc}",
+            payload={"previous_version": prev_version, "new_version": new_version},
+        )
 
-        prev_active_bytes = active_path.read_bytes() if active_path.exists() else None
-        prev_snapshot_bytes = snapshot_path.read_bytes() if snapshot_path.exists() else None
+    # The parent snapshot is only ever created, never overwritten; compensation for it
+    # is therefore always "remove the file we created" (prev bytes = None).
+    snap = _OperatorFileSnapshot(
+        prev_active_bytes=prev_active_bytes,
+        prev_snapshot_bytes=prev_snapshot_bytes,
+        prev_parent_snapshot_bytes=None,
+        parent_snapshot_path=parent_snapshot_path,
+        parent_snapshot_written=False,
+        prev_captured=True,
+    )
 
-        try:
-            parent_snapshot_path = _resolve_snapshot_path(snapshots_dir, prev_version)
-        except PolicyError as exc:
-            parent_snapshot_path = None
-            ledger.log_audit(
-                event_type="policy_parent_snapshot_skipped",
-                severity="warning",
-                detail=f"Skipped parent snapshot for legacy active version '{prev_version}': {exc}",
-                payload={"previous_version": prev_version, "new_version": new_version},
-            )
+    try:
         if parent_snapshot_path is not None and not parent_snapshot_path.exists():
-            prev_parent_snapshot_bytes = None
             save_policy_file(current, parent_snapshot_path)
-            parent_snapshot_written = True
+            snap = snap._replace(parent_snapshot_written=True)
 
         # Warn if on-disk active.json drifted from the authoritative ledger version before overwriting.
         if active_path.exists():
@@ -816,7 +921,6 @@ def _commit_operator_policy_version(
                 )
 
         save_policy_file(updated, snapshot_path)
-        snapshot_written = True
 
         prev_row = ledger.get_policy_version(prev_version)
         if prev_row is not None and prev_row.get("status") == "active":
@@ -845,28 +949,10 @@ def _commit_operator_policy_version(
             payload=audit_payload,
         )
         save_policy_file(updated, active_path)
-        active_written = True
-    except Exception:
-        if active_written or (
-            active_path.exists()
-            and prev_active_bytes is not None
-            and active_path.read_bytes() != prev_active_bytes
-        ):
-            if prev_active_bytes is not None:
-                active_path.write_bytes(prev_active_bytes)
-            elif active_path.exists():
-                active_path.unlink()
-        if snapshot_written:
-            if prev_snapshot_bytes is not None:
-                snapshot_path.write_bytes(prev_snapshot_bytes)
-            elif snapshot_path.exists():
-                snapshot_path.unlink()
-        if parent_snapshot_written and parent_snapshot_path is not None:
-            if prev_parent_snapshot_bytes is not None:
-                parent_snapshot_path.write_bytes(prev_parent_snapshot_bytes)
-            elif parent_snapshot_path.exists():
-                parent_snapshot_path.unlink()
+    except BaseException:
+        _restore_operator_policy_files(active_path, snapshot_path, snap)
         raise
+    return snap
 
 
 def update_policy_pricing(
@@ -893,7 +979,7 @@ def update_policy_pricing(
 
     snapshot_path = _resolve_snapshot_path(snapshots_dir, new_version)
 
-    with ledger.transaction():
+    with _operator_policy_transaction(ledger, active_path, snapshot_path) as snap_box:
         current, prev_version = _load_authoritative_for_operator_update(
             ledger, new_version, "updating pricing"
         )
@@ -934,7 +1020,7 @@ def update_policy_pricing(
         )
         updated["pricing"] = new_pricing
 
-        _commit_operator_policy_version(
+        snap = _commit_operator_policy_version(
             ledger,
             current=current,
             prev_version=prev_version,
@@ -956,6 +1042,7 @@ def update_policy_pricing(
                 "merge": bool(merge),
             },
         )
+        snap_box[0] = snap
     return updated
 
 
@@ -989,7 +1076,7 @@ def update_policy_model_tiers(
     tier_counts = {tier: len(models) for tier, models in normalized_tiers.items()}
     snapshot_path = _resolve_snapshot_path(snapshots_dir, new_version)
 
-    with ledger.transaction():
+    with _operator_policy_transaction(ledger, active_path, snapshot_path) as snap_box:
         current, prev_version = _load_authoritative_for_operator_update(
             ledger, new_version, "updating model tiers"
         )
@@ -1008,7 +1095,7 @@ def update_policy_model_tiers(
         updated_tunable["model_tiers"] = normalized_tiers
         updated["tunable"] = updated_tunable
 
-        _commit_operator_policy_version(
+        snap = _commit_operator_policy_version(
             ledger,
             current=current,
             prev_version=prev_version,
@@ -1028,4 +1115,5 @@ def update_policy_model_tiers(
                 "tier_counts": tier_counts,
             },
         )
+        snap_box[0] = snap
     return updated

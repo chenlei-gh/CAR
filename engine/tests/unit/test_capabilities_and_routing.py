@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cost_aware_router.capabilities import build_capability_profiles
+from cost_aware_router.capabilities import build_capability_profiles, infer_model_family
 from cost_aware_router.ledger import Ledger
 from cost_aware_router.models import TaskSpec
 from cost_aware_router.policy import PolicyError, build_candidate_policy, load_default_policy
@@ -138,8 +138,10 @@ class TestCapabilitiesAndRouting(unittest.TestCase):
         )
         self.assertEqual(dec_ar.deliberation_level, "D2")
         self.assertEqual(len(dec_ar.selected_models), 2)
-        self.assertIn("p/claude-a", dec_ar.selected_models)
         self.assertIn("p/qwen-a", dec_ar.selected_models)
+        self.assertEqual(
+            len({infer_model_family(m) for m in dec_ar.selected_models}), 2
+        )
 
     def test_shadow_comparison_reports_diffs(self) -> None:
         base = load_default_policy()

@@ -20,17 +20,17 @@ Produce **one** clear, evidence-backed recommendation or verified change — nev
 5. **Select roles minimally.** Spawn only roles that can change the outcome (default max 3 concurrent subagents, depth 1).
 6. **Keep initial reviews independent.** Do not leak another participant's view, model name, vendor, price, or vote count during blind Phase 1 or anonymous Phase 3 cross-examination.
 7. **Reuse sessions properly.** Use `session_id` to continue cross-examination or tight follow-ups, and **never** pass `model` together with `session_id`.
-8. **Arbitrate by evidence, not votes.** Deduplicate same-source claims. Prioritize P0–P3 evidence and falsifying minority counter-examples over repeated P6 opinions.
+8. **Arbitrate by evidence, not votes.** Deduplicate same-source claims. Prioritize P0–P5 evidence and falsifying minority counter-examples over repeated P6 opinions (evidence hierarchy per `../multi-model-deliberation/SKILL.md`, Phase 4).
 9. **Prefer actionable convergence.** If competing options share the same safe, reversible next step, recommend that step and preserve unresolved strategic disagreement with a re-evaluation trigger.
 10. **Record verified outcomes.** When the local engine is enabled, prefer `car sample record` to log the work item, every attempt (failures/timeouts/retries separately), outcome, and strictly gated attributions (`deterministic`/`human` + non-empty `evidence_ref` only). Never erase a failed attempt with a later success or promote unverified outcomes into quality calibration.
 11. **Centralized multi-level decomposition (depth = 1).** Accept structured `subtasks` proposals from subagents whose slice proves oversized; verify disjoint write scopes, dependencies, budget, and concurrency (default max 3 active at once), then dispatch sibling subagents in batches. Never allow recursive sub-delegation.
 
 ## Proactive Split & Recovery
 
-- For every large task, explicitly assess splitting. Default to splitting independent work; stay unsplit only for a stated coupling, overhead, risk, or authorization reason.
-- Keep lightweight lookups on L1. Two or more independent deep-research questions default to L3 parallel `read_only` researchers returning concise cited summaries.
-- Fix contracts/interfaces, ownership, and acceptance criteria before parallel implementation; assign disjoint files/resources. The parent integrates and verifies, with independent review according to risk.
-- After phase changes, stalls, or compaction, preserve verified results and schedule only unfinished or unverified work.
+Split defaults, L1-vs-L3 research routing, parallel write gating, and stall/compaction recovery follow `../SKILL.md` → "Decision Checkpoint" (Explore / Implement / Reassess & Stall) as the single source of truth. Orchestrator-specific duties:
+
+- Assess splitting for every large task; default to splitting independent work and stay unsplit only for a stated coupling, overhead, risk, or authorization reason.
+- The parent fixes contracts/interfaces, ownership, and acceptance criteria before dispatch, integrates and verifies results, and arranges independent review according to risk.
 
 ## Delegation Brief Contract
 

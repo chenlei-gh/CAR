@@ -31,7 +31,14 @@ from .deliberation import decide_deliberation_level
 from .ledger import Ledger
 from .models import BudgetSnapshot, RoutingDecision, TaskSpec
 from .statistics import percentile
-from .scheduler import plan_assignment
+from .scheduler import (
+    _estimate_pricing_prior_usd,
+    _resolve_cost,
+    _resolve_latency,
+    _stable_hash,
+    evaluate_candidate_qualification,
+    plan_assignment,
+)
 
 
 def route_task(
@@ -395,7 +402,7 @@ def route_task(
         selected = []
         reason = f"Blocked by strict budget preflight: {budget_plan.get('strict_preflight_reason')}"
 
-    if scheduler_blocked and execution_allowed:
+    if (scheduler_blocked or (roles and candidates and not selected)) and execution_allowed:
         execution_allowed = False
         execution_path = "blocked"
         reason = "No complete eligible assignment; do not dispatch a partial plan."
@@ -895,51 +902,95 @@ def _select_models_for_roles(
     warnings: List[str] = []
     eligible: List[str] = []
 
+    strict = task.risk_level == "high" or not task.reversible
+    strict_context = "high_risk" if task.risk_level == "high" else "irreversible"
+    unique_roles = list(dict.fromkeys(roles))
+    scheduler_mode = tunable.get("scheduler_mode", "shadow")
+
     for model_id in candidates:
         prof = profiles.get(model_id)
-        if prof and prof.get("drift_detected") and task.risk_level == "high":
-            excluded[model_id] = "drift_detected_on_high_risk_task"
+        lat_checks = [_resolve_latency(prof, task.task_class, r) for r in unique_roles] if unique_roles else [_resolve_latency(prof, task.task_class, None)]
+        worst_health = "open" if any(c["health"] == "open" for c in lat_checks) else lat_checks[0]["health"]
+        uncalibrated = (not prof) or prof.get("calibration_status") in ("unknown", "insufficient_data")
+        drift_detected = bool(prof and prof.get("drift_detected"))
+        excl_reason = evaluate_candidate_qualification(
+            latency_health=worst_health,
+            drift_detected=drift_detected,
+            uncalibrated=uncalibrated,
+            strict=strict,
+            strict_context=strict_context,
+            enforce_uncalibrated_on_strict=False,
+        )
+        if excl_reason is not None:
+            excluded[model_id] = excl_reason
             continue
         eligible.append(model_id)
 
-    if not eligible:
-        warnings.append("All candidate models were excluded by risk/drift checks; falling back to candidate list with warning.")
-        eligible = list(candidates)
-        excluded = {}
+    if candidates and not eligible:
+        warnings.append(
+            "All candidate models were excluded by hard health/drift qualification checks; "
+            "leaving selection empty (no fallback to open-health or drifted strict-task models)."
+        )
 
-    # Determine conservative cost imputation for calibrated models missing cost data
-    known_costs = [
-        float(profiles[m]["avg_cost_usd"])
-        for m in eligible
-        if profiles.get(m) and profiles[m].get("avg_cost_usd") is not None
-    ]
+    # Determine conservative cost fallback: empirical avg_cost_usd -> pricing_prior -> unknown penalty.
+    pricing = policy.get("pricing", {}) if isinstance(policy, dict) else {}
+    pricing_priors: Dict[str, float] = {}
+    known_empirical_costs: List[float] = []
+    for m in eligible:
+        prof = profiles.get(m)
+        if prof and prof.get("avg_cost_usd") is not None:
+            known_empirical_costs.append(float(prof["avg_cost_usd"]))
+        prior_val = _estimate_pricing_prior_usd(pricing, m, task)
+        if prior_val is not None:
+            pricing_priors[m] = prior_val
+    known_costs = known_empirical_costs or list(pricing_priors.values())
     unknown_cost_fallback = float(
         percentile(known_costs, 50.0)
         if known_costs
         else tunable.get("unknown_cost_penalty_usd", 0.25)
     )
-    use_conservative = task.risk_level == "high" or not task.reversible
+    use_conservative = strict
     hysteresis_margin = float(tunable.get("score_hysteresis_margin", 0.02))
+    tie_seed = rng_seed if rng_seed is not None else task.task_id
 
     # Pre-score candidates independently per role (capability threshold first, then cost/speed).
-    role_scores: Dict[str, List[Tuple[int, int, float, str, str, float, float, str]]] = {}
+    role_scores: Dict[str, List[Tuple[int, int, float, str, str, float, float, str, str]]] = {}
     any_calibrated = False
     unknown_cost_models: List[str] = []
     seen_unknown_cost = set()
+    pricing_prior_models: List[str] = []
+    seen_pricing_prior = set()
+    missing_latency_models: List[str] = []
+    seen_missing_latency = set()
 
     for slot_role in set(roles):
         mode_weights = _role_mode_weights(slot_role, task, deliberation_level, tunable)
         tier_order = _tier_preference_for_role(slot_role, deliberation_level, task)
         tier_rank_map = {tier: idx for idx, tier in enumerate(tier_order)}
         is_core = _is_core_deliberation_role(slot_role, deliberation_level, task)
-        scored_for_role: List[Tuple[int, int, float, str, str, float, float, str]] = []
+        scored_for_role: List[Tuple[int, int, float, str, str, float, float, str, str]] = []
 
         for model_id in eligible:
             tier_name = tier_index.get(model_id, "unassigned")
             tier_rank = tier_rank_map.get(tier_name, _DEFAULT_TIER_UNASSIGNED_RANK) if has_tiers else 0
+            tie_hash = _stable_hash(tie_seed, task.task_id, slot_role, model_id)
             prof = profiles.get(model_id)
+            cost_info = _resolve_cost(
+                prof,
+                unknown_cost_fallback,
+                pricing_prior_usd=pricing_priors.get(model_id),
+            )
+            cost = float(cost_info["usd"])
+            lat_info = _resolve_latency(prof, task.task_class, slot_role)
+            if lat_info["ms"] is None and model_id not in seen_missing_latency:
+                seen_missing_latency.add(model_id)
+                missing_latency_models.append(model_id)
+
             if not prof or prof.get("calibration_status") in ("unknown", "insufficient_data"):
-                scored_for_role.append((0, tier_rank, 0.5, model_id, "uncalibrated", 0.0, unknown_cost_fallback, tier_name))
+                if cost_info["source"] == "pricing_prior" and model_id not in seen_pricing_prior:
+                    seen_pricing_prior.add(model_id)
+                    pricing_prior_models.append(model_id)
+                scored_for_role.append((0, tier_rank, 0.5, model_id, "uncalibrated", 0.0, cost, tier_name, tie_hash))
                 continue
             any_calibrated = True
             success = lookup_calibrated_score(
@@ -951,15 +1002,15 @@ def _select_models_for_roles(
             if success is None:
                 success = 0.5
             violation = prof.get("protocol_violation_rate") or 0.0
-            raw_cost = prof.get("avg_cost_usd")
-            if raw_cost is None:
-                cost = unknown_cost_fallback
+            if cost_info["source"] == "pricing_prior":
+                if model_id not in seen_pricing_prior:
+                    seen_pricing_prior.add(model_id)
+                    pricing_prior_models.append(model_id)
+            elif cost_info["source"] == "unknown_fallback":
                 if model_id not in seen_unknown_cost:
                     seen_unknown_cost.add(model_id)
                     unknown_cost_models.append(model_id)
-            else:
-                cost = float(raw_cost)
-            latency_s = (prof.get("avg_latency_ms") or 0.0) / 1000.0
+            latency_s = (lat_info["ms"] or 0.0) / 1000.0
             utility = (
                 success
                 - mode_weights.get("cost", 0.35) * cost
@@ -969,9 +1020,9 @@ def _select_models_for_roles(
             ess = float(prof.get("effective_sample_size") or prof.get("verified_attribution_samples") or 0.0)
             # Only demote calibrated models below neutral prior when evidence shows poor reliability.
             demoted = 1 if (is_core and success < 0.5) else 0
-            scored_for_role.append((demoted, tier_rank, utility, model_id, "calibrated", ess, cost, tier_name))
+            scored_for_role.append((demoted, tier_rank, utility, model_id, "calibrated", ess, cost, tier_name, tie_hash))
 
-        scored_for_role.sort(key=lambda item: (item[0], item[1], -item[2], item[3]))
+        scored_for_role.sort(key=lambda item: (item[0], item[1], -item[2], item[8], item[3]))
 
         # Hysteresis / stability tie-break within the same demotion and tier band.
         if hysteresis_margin > 0 and len(scored_for_role) > 1:
@@ -990,14 +1041,24 @@ def _select_models_for_roles(
 
         role_scores[slot_role] = scored_for_role
 
+    if pricing_prior_models:
+        warnings.append(
+            f"Reference pricing_prior cost used for model(s) {', '.join(pricing_prior_models)} "
+            "(estimated from policy.pricing, NOT billed cost)."
+        )
     if unknown_cost_models:
         warnings.append(
             f"Unknown average cost for calibrated model(s) {', '.join(unknown_cost_models)}; "
             f"applied conservative fallback cost ${unknown_cost_fallback:.4f} instead of $0.0."
         )
+    if missing_latency_models and eligible:
+        warnings.append(
+            f"Missing measured latency coverage for candidate(s): {', '.join(missing_latency_models)}; "
+            "speed is NOT validated as measured fast."
+        )
 
     has_core_slot = any(_is_core_deliberation_role(r, deliberation_level, task) for r in roles)
-    if not any_calibrated:
+    if not any_calibrated and eligible:
         if has_tiers:
             warnings.append(
                 "Insufficient verified historical samples; using configured tunable.model_tiers priors "
@@ -1015,24 +1076,26 @@ def _select_models_for_roles(
             )
 
     # Conservative exploration only in adaptive mode on non-high-risk, non-D2/D3 tasks.
-    is_exploration = False
-    if (
+    exploration_eligible = (
         system_mode == "adaptive"
         and any_calibrated
         and deliberation_level not in ("D2", "D3")
         and not (task.risk_level == "high" and forbid_unverified_high)
         and len(eligible) > len(roles)
-        and rng.random() < exp_rate
-    ):
-        is_exploration = True
+    )
+    exploration_triggered = bool(exploration_eligible and rng.random() < exp_rate)
+    is_exploration = False
+    exploration_probs: Dict[str, float] = {}
 
     selected: List[str] = []
     used_families = set()
     used_models = set()
     downgraded_core_notes: List[str] = []
     uncalibrated_flagship_used = False
+    uncalibrated_selected: List[str] = []
 
     def _pick_for_slot(slot_role: str, prefer_exploration: bool) -> Optional[Tuple[str, str, str]]:
+        nonlocal is_exploration
         pool = [item for item in role_scores[slot_role] if item[3] not in used_models]
         if not pool:
             return None
@@ -1040,6 +1103,10 @@ def _select_models_for_roles(
             uncalibrated = [item for item in pool if item[4] == "uncalibrated"]
             if uncalibrated:
                 pick = rng.choice(uncalibrated)
+                is_exploration = True
+                p_each = round(exp_rate / len(uncalibrated), 4)
+                for item in uncalibrated:
+                    exploration_probs[item[3]] = p_each
                 return pick[3], pick[7], pick[4]
         # First pass: prefer distinct inferred families to reduce correlated priors.
         for item in pool:
@@ -1051,7 +1118,7 @@ def _select_models_for_roles(
 
     for idx, slot_role in enumerate(roles):
         chosen = _pick_for_slot(
-            slot_role, prefer_exploration=(is_exploration and idx == 0)
+            slot_role, prefer_exploration=(exploration_triggered and idx == 0)
         )
         if chosen is None:
             break
@@ -1059,6 +1126,8 @@ def _select_models_for_roles(
         selected.append(model_id)
         used_models.add(model_id)
         used_families.add(infer_model_family(model_id))
+        if cal_status == "uncalibrated":
+            uncalibrated_selected.append(model_id)
 
         if has_tiers and _is_core_deliberation_role(slot_role, deliberation_level, task):
             if tier_name != "flagship":
@@ -1087,21 +1156,19 @@ def _select_models_for_roles(
             "Flagship deliberation seat(s) selected via tunable.model_tiers prior without sufficient verified samples; "
             "treat as initial prior until calibrated data accumulates."
         )
+    if strict and uncalibrated_selected and scheduler_mode != "active":
+        warnings.append(
+            f"Strict task ({strict_context}): baseline selection includes uncalibrated model(s) "
+            f"{', '.join(uncalibrated_selected)} via prior/fallback; scheduler_mode='active' blocks "
+            "uncalibrated candidates on strict tasks."
+        )
 
     if len(used_families) < len(selected) and len(selected) > 1:
         warnings.append(
             "Fewer distinct inferred model families than requested roles; label deliberation as multi-session where overlapping."
         )
 
-    # Log honest selection probability proxy for future counterfactual auditing.
-    probs: Dict[str, float] = {}
-    n_elig = len(eligible)
-    for m in eligible:
-        if not any_calibrated and not has_tiers:
-            probs[m] = round(1.0 / n_elig, 4)
-        elif m in selected:
-            probs[m] = round(max(0.05, (1.0 - exp_rate) / max(1, len(selected))), 4)
-        else:
-            probs[m] = round(exp_rate / max(1, n_elig - len(selected)), 4) if n_elig > len(selected) else 0.0
+    # Emit honest selection_probabilities: {} for deterministic picks (no fabricated proxies).
+    probs: Dict[str, float] = exploration_probs if is_exploration else {}
 
     return selected, excluded, probs, is_exploration, warnings

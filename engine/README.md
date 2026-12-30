@@ -19,7 +19,7 @@
 | `statistics.py` | 定点数（`USD_SCALE=100_000_000`，`1e-8 USD` 精度）金额换算、Wilson 区间、Beta 与分层收缩后验、非劣效检验、配对二元比较（Wald 差值区间裁剪至 `[-1, 1]` + log-space 精确双侧 McNemar p 值防溢出 + 小样本四字段区分）、P50/P95/CVaR95、EWMA/CUSUM 漂移检测 |
 | `policy.py` | 策略加载、校验、版本快照、SQLite 权威策略单一事实来源（`authoritative_policy` 优先，`active.json` 仅为可重建副本）、自然序（`v10 > v9`）回退及不可进化红线（`frozen_guardrails`）；校验主动并行规划旋钮 `parallel_phase_planning_enabled`（布尔）与 `max_parallel_workers_per_task`（整数 ∈ `[1, max_concurrent_subagents_cap]`） |
 | `budget.py` | 严格 / 受控 / 观察三种预算模式；定点数精准比较 `settled + reserved + upper_bound <= budget`；防低额预留定价绑定校验；超时保留预留 |
-| `ledger.py` | SQLite Schema v2 账本（含 `experiment_runs`/`experiment_items`）；`BEGIN IMMEDIATE` 可重入事务与 `SQLITE_BUSY` 重试；实验项原子领取（`_active_reservation` 持久化绑定）、原子结算、对账与事务内 `run_status` 即时同步（严禁静默截断负余额）；SQLite 权威策略读取（`get_authoritative_policy`）；轻量经验观测表 `experiences`（调用方提供 32 位十六进制 `event_id` 为主键，重试复用，独立于预算/训练样本，旧库打开时幂等建表） |
+| `ledger.py` | SQLite Schema v2 账本（含 `experiment_runs`/`experiment_items`）；嵌套安全的 `BEGIN IMMEDIATE` 事务封装与 `SQLITE_BUSY` 重试；实验项原子领取（`_active_reservation` 持久化绑定）、原子结算、对账与事务内 `run_status` 即时同步（严禁静默截断负余额）；SQLite 权威策略读取（`get_authoritative_policy`）；轻量经验观测表 `experiences`（调用方提供 32 位十六进制 `event_id` 为主键，重试复用，独立于预算/训练样本，旧库打开时幂等建表） |
 | `decision.py` | 跨学科协作方案 `A`–`E` 价值信息量（VOI）评估（安全红线优先级高于 VOI，不捏造虚假美元损失） |
 | `deliberation.py` | 协议状态机、修复后的 D0 触发规则、分离战略收敛（`strategic_converged`）与行动收敛（`action_converged`）、未收敛后 `tool_verify` 结构化约束与 `finalize` 拒止、Phase 1 提案 `bundle_sha256` 锁定/防篡改校验、四类分歧分类、同源证据去重、匿名化中转、三层合规校验、`decision_hash` 验证绑定与原子 checkpoint 提交 |
 | `capabilities.py` | 基于确定性/人工验证与阶段级贡献归因的贝叶斯 Beta 下界、`(task_class, role)` 分层收缩画像、P95/CVaR95 尾成本与 EWMA/CUSUM 漂移检测 |
@@ -28,7 +28,7 @@
 | `evolution.py` | 离线失败诊断、回归候选用例生成、候选策略提议、fail-closed 红线与留出集门禁（强制版本绑定、缺失/非有限指标拦截、未知成本上限、改善死区、非劣效统计）、事务内串行化冷却期晋升、损坏 `active.json` 拒止、跨存储异常回滚与一键回滚 |
 | `experiments.py` | 零付费离线历史回放（`run_offline_replay`）、6 项确定性本地故障注入套件（`run_fault_injection_suite`）、SQLite 持久化可恢复 A–F 批量对照实验运行器（`ExperimentRunner`，含 `needs_reconciliation` 布尔信号、全量成本/超支/未对账预留统计与配对 McNemar 比较） |
 | `recovery.py` | 幂等执行键（兼容历史格式并按 `attempt` 隔离重试）、非模型错误分类、账本健康与表结构兼容性检查、未完成任务与悬空预留审计 |
-| `cli.py` | 统一 JSON 输出命令行入口（含严格布尔解析与拒止退出码 `2`；`migrate` 自动备份与原子迁移、`experience add/summary` 轻量经验记录与四维聚合统计） |
+| `cli.py` | 统一 JSON 输出命令行入口（含严格布尔解析与拒止退出码 `2`；`migrate` 自动备份与原子迁移、`experience add/summary` 轻量经验记录与四维聚合统计、`sample record` 单事务采样闭环、`sampling health` 采样健康诊断、`policy set-pricing`/`policy set-tiers` 人工定价与能力分层更新、`export-audit` 审计事件导出） |
 
 ## 关键安全与可靠性契约
 
@@ -113,11 +113,14 @@ PYTHONPATH=src python3 -m cost_aware_router.cli validate-deliberation \
   --mode phase3 --known-origins 'repo:schema.sql' --input '...'
 
 # 持久化审议工作流（仅约束 CLI 协议状态，非法跳步返回退出码 2）
-PYTHONPATH=src python3 -m cost_aware_router.cli workflow start --input '{"task_id":"wf-1","task_class":"architecture","risk_level":"high","reversible":false,"material_uncertainty":true}'
+PYTHONPATH=src python3 -m cost_aware_router.cli workflow start --input '{"task_id":"wf-1","task_class":"arch_decision","risk_level":"high","reversible":false,"material_uncertainty":true}'
 PYTHONPATH=src python3 -m cost_aware_router.cli workflow next --task-id wf-1
 PYTHONPATH=src python3 -m cost_aware_router.cli workflow submit --task-id wf-1 --stage phase1 --input '{"proposals":[...]}'
 PYTHONPATH=src python3 -m cost_aware_router.cli workflow submit --task-id wf-1 --stage phase2 --input '{}'
 PYTHONPATH=src python3 -m cost_aware_router.cli workflow verify --task-id wf-1 --status pass --verification-type deterministic --summary 'tests passed'
+# 受限恢复：在非终态工作流上为开放分歧补交解决依据（会使旧验证失效，需重新 verify 后才能 finalize；
+# goal_or_risk_preference 类分歧须额外提供 --user-confirmation-ref）
+PYTHONPATH=src python3 -m cost_aware_router.cli workflow resolve --task-id wf-1 --disagreement-id D_action_convergence --resolution 'shared first step agreed and verified' --evidence-ref 'pytest:pass' --resolved-by operator
 PYTHONPATH=src python3 -m cost_aware_router.cli workflow finalize --task-id wf-1 --summary 'done'
 PYTHONPATH=src python3 -m cost_aware_router.cli workflow resume --task-id wf-1
 
@@ -180,6 +183,7 @@ PYTHONPATH=src python3 -m cost_aware_router.cli experience summary
 - `car models` / `car models --health` / `car models --performance` / `car models --rank`：只读历史摘要、按任务角色的健康度、详细画像或全量分维度排行，不是实时供应商状态。单次调用和端到端任务分别统计；小样本回退，未计时不是零耗时。轻量 pass 不计入质量校准。`--health` 附带各模型的 `delivery` 计数（仅观测提示，不污染质量校准、不单次熔断）；非 `--health` 视图不再额外计算经验摘要。
 - `car route --input '{"task_id":"demo","task_class":"research","independent_subtasks":2}' --models 'p/a,p/b' --explain`：示例 ID 仅用于离线比较。`phase_plan.scheduler` 对照基线和候选；`--explain` 展示逐角色候选分项（含 `cost_source`：`avg_cost_usd` 实测均值优先，缺失时回退至 `pricing.models` 的 `pricing_prior` 参考先验，未配置时为 `unknown_fallback`）。串行阶段累加，已确认并行阶段取最长时间。搜索有界，不保证任意规模全局最优。`cascade_plan` 仅认实测 `avg_cost_usd`，不触发调用，也不替代预算检查。
 - `car policy set-pricing --version v2-pricing --pricing pricing.json`：显式人工更新本机定价表（可选 `--merge` 合并已有模型）。严格保留 `frozen_guardrails`、`tunable` 与 `system_mode`，自动存档旧版本快照并原子同步 SQLite 与 `active.json`，可随时通过 `car policy rollback` 回退；自动演化提案仍禁止修改定价。
+- `car policy set-tiers --version v2-tiers --tiers tiers.json`：显式人工更新 `tunable.model_tiers` 能力分层先验。`--tiers` 为 JSON 文件路径或内联对象，映射 `flagship`/`balanced`/`fast` 到模型 ID 列表（如 `{"flagship":["p/claude-1"],"balanced":["p/qwen-1"],"fast":["p/gpt-1"]}`）；`--version` 必须是尚未存在的新版本号，可选 `--description`。仅改动 `model_tiers`，严格保留 `frozen_guardrails`、定价与其他 `tunable` 规则，生成带版本的活跃策略，可通过 `car policy rollback` 回退。
 - `tunable.scheduler_mode` 支持 `off`、`shadow`（含旧策略缺省）、`active`。`shadow` 不替换正式选择；只有经策略流程启用 `active` 且 `system_mode` 为 `assist` 或 `adaptive` 才使用新指派。无完整合格组合时阻断。回退可恢复旧策略或设为 `off`。`slo_seconds` 是任务类到软目标秒数的映射，未配置项默认 90 秒，不中断宿主。`cascade_enabled` 控制级联建议。Thompson 探索默认关闭，需 `adaptive`、`thompson_enabled=true`、低风险可逆且通过探索率门控。不要将影子计划或预算阻断时的候选用于执行。
 
 ## 运行测试

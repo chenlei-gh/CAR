@@ -456,6 +456,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_route.add_argument("--input", required=True, help="Task JSON string, file path, or '-' for stdin.")
     p_route.add_argument("--models", default="", help="Comma-separated exact native model IDs.")
     p_route.add_argument("--explain", action="store_true", help="Include role scores and shadow assignment details.")
+    p_route.add_argument("--compact", action="store_true", help="Emit a concise summary instead of the full routing payload.")
     p_route.add_argument("--record", action="store_true", help="Persist task & routing metadata to ledger.")
 
     p_pd = sub.add_parser("plan-deliberation", help="Decide D0-D3 deliberation plan for a task JSON.")
@@ -510,6 +511,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bres.add_argument("--reservation-id", required=True)
     p_bres.add_argument("--status", required=True)
     p_bres.add_argument("--settled-usd", type=float, default=None)
+    p_bres.add_argument("--task-id", default=None, help="Optional ownership guard: expected task_id.")
+    p_bres.add_argument("--call-id", default=None, help="Optional ownership guard: expected call_id.")
     p_brec = p_budget_sub.add_parser("reconcile")
     p_brec.add_argument("--call-id", required=True)
     p_brec.add_argument("--cost-usd", type=float, default=None)
@@ -1259,12 +1262,31 @@ def main(argv: Optional[List[str]] = None) -> int:
                         is_exploration=decision.is_exploration,
                         metadata=meta_to_store,
                     )
-                out = decision.to_dict()
-                if args.explain:
-                    out["explanation"] = decision.phase_plan.get("scheduler", {"status": "not_applicable"})
+                if args.compact:
+                    scheduler_info = decision.phase_plan.get("scheduler")
+                    out = {
+                        "task_id": decision.task_id,
+                        "execution_path": decision.execution_path,
+                        "execution_allowed": decision.execution_allowed,
+                        "deliberation_level": decision.deliberation_level,
+                        "roles": decision.roles,
+                        "selected_models": decision.selected_models,
+                        "excluded_models": decision.excluded_models,
+                        "warnings": decision.warnings,
+                        "reason": decision.reason,
+                        "requires_authorization": decision.requires_authorization,
+                        "budget_mode": decision.budget_plan.get("budget_mode", task.budget_mode),
+                        "scheduler_mode": (
+                            scheduler_info.get("mode") if isinstance(scheduler_info, dict) else None
+                        ),
+                    }
                 else:
-                    for item in out["phase_plan"].get("scheduler", {}).get("assignments", []):
-                        item.pop("options_considered", None)
+                    out = decision.to_dict()
+                    if args.explain:
+                        out["explanation"] = decision.phase_plan.get("scheduler", {"status": "not_applicable"})
+                    else:
+                        for item in out["phase_plan"].get("scheduler", {}).get("assignments", []):
+                            item.pop("options_considered", None)
                 if policy_warning:
                     out["policy_warning"] = policy_warning
                 return _emit(out, 0 if decision.execution_allowed else 2)
@@ -1320,7 +1342,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                         )
                     return _emit({"reservation_id": rid, "status": "in_flight", "decision": dec.to_dict()})
                 if args.budget_cmd == "resolve":
-                    action = ledger.resolve_reservation(args.reservation_id, args.status, args.settled_usd)
+                    action = ledger.resolve_reservation(
+                        args.reservation_id,
+                        args.status,
+                        args.settled_usd,
+                        expected_task_id=args.task_id,
+                        expected_call_id=args.call_id,
+                    )
                     return _emit({"reservation_id": args.reservation_id, "action": action})
                 if args.budget_cmd == "reconcile":
                     result = ledger.reconcile_call(
@@ -1341,40 +1369,100 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.command == "record":
                 data = _load_json_arg(args.input)
                 if args.record_cmd == "call":
+                    _call_allowed_fields = frozenset({
+                        "call_id",
+                        "idempotency_key",
+                        "task_id",
+                        "role",
+                        "phase",
+                        "round_index",
+                        "attempt",
+                        "model_id",
+                        "model_version",
+                        "selection_probability",
+                        "is_exploration",
+                        "status",
+                        "input_tokens",
+                        "output_tokens",
+                        "reasoning_tokens",
+                        "cached_tokens",
+                        "cost_usd",
+                        "cost_is_estimated",
+                        "latency_ms",
+                        "protocol_valid",
+                        "compliance_layer",
+                        "error_kind",
+                        "notes",
+                    })
+                    if not isinstance(data, dict):
+                        raise TaskInputError(
+                            f"Call input must be a JSON object, got {type(data).__name__}."
+                        )
+                    unknown_fields = sorted(set(data.keys()) - _call_allowed_fields)
+                    if unknown_fields:
+                        raise TaskInputError(
+                            f"Unknown call field(s) rejected: {', '.join(unknown_fields)}. "
+                            f"Allowed fields: {', '.join(sorted(_call_allowed_fields))}."
+                        )
+                    missing_fields = [
+                        k for k in ("task_id", "role", "phase", "model_id")
+                        if not isinstance(data.get(k), str) or not data[k].strip()
+                    ]
+                    if missing_fields:
+                        raise TaskInputError(
+                            f"Missing or invalid required call field(s): {', '.join(missing_fields)}."
+                        )
+                    round_index = data.get("round_index", 0)
+                    if isinstance(round_index, bool) or not isinstance(round_index, int) or round_index < 0:
+                        raise TaskInputError(
+                            f"round_index must be a non-negative integer, got {round_index!r}."
+                        )
+                    attempt = data.get("attempt", 0)
+                    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
+                        raise TaskInputError(
+                            f"attempt must be a non-negative integer, got {attempt!r}."
+                        )
                     call_id = data.get("call_id") or f"call_{uuid.uuid4().hex[:10]}"
-                    idk = data.get("idempotency_key") or make_idempotency_key(
-                        data["task_id"],
-                        data["role"],
-                        data["phase"],
-                        int(data.get("round_index", 0)),
-                        data["model_id"],
-                        attempt=int(data.get("attempt", 0)),
-                    )
-                    inserted = ledger.record_call(
-                        call_id=call_id,
-                        idempotency_key=idk,
-                        task_id=data["task_id"],
-                        role=data["role"],
-                        phase=data["phase"],
-                        model_id=data["model_id"],
-                        model_version=data.get("model_version"),
-                        selection_probability=data.get("selection_probability"),
-                        is_exploration=_parse_bool(data.get("is_exploration"), "is_exploration", default=False),
-                        status=data.get("status", "completed"),
-                        input_tokens=data.get("input_tokens"),
-                        output_tokens=data.get("output_tokens"),
-                        reasoning_tokens=data.get("reasoning_tokens"),
-                        cached_tokens=data.get("cached_tokens"),
-                        cost_usd=data.get("cost_usd"),
-                        cost_is_estimated=_parse_bool(
-                            data.get("cost_is_estimated"), "cost_is_estimated", default=False
-                        ),
-                        latency_ms=data.get("latency_ms"),
-                        protocol_valid=_parse_optional_bool(data.get("protocol_valid"), "protocol_valid"),
-                        compliance_layer=data.get("compliance_layer"),
-                        error_kind=data.get("error_kind"),
-                        notes=data.get("notes", ""),
-                    )
+                    if not isinstance(call_id, str) or not call_id.strip():
+                        raise TaskInputError(f"call_id must be a non-empty string, got {call_id!r}.")
+                    try:
+                        idk = data.get("idempotency_key") or make_idempotency_key(
+                            data["task_id"],
+                            data["role"],
+                            data["phase"],
+                            round_index,
+                            data["model_id"],
+                            attempt=attempt,
+                        )
+                        inserted = ledger.record_call(
+                            call_id=call_id,
+                            idempotency_key=idk,
+                            task_id=data["task_id"],
+                            role=data["role"],
+                            phase=data["phase"],
+                            model_id=data["model_id"],
+                            model_version=data.get("model_version"),
+                            selection_probability=data.get("selection_probability"),
+                            is_exploration=_parse_bool(data.get("is_exploration"), "is_exploration", default=False),
+                            status=data.get("status", "completed"),
+                            input_tokens=data.get("input_tokens"),
+                            output_tokens=data.get("output_tokens"),
+                            reasoning_tokens=data.get("reasoning_tokens"),
+                            cached_tokens=data.get("cached_tokens"),
+                            cost_usd=data.get("cost_usd"),
+                            cost_is_estimated=_parse_bool(
+                                data.get("cost_is_estimated"), "cost_is_estimated", default=False
+                            ),
+                            latency_ms=data.get("latency_ms"),
+                            protocol_valid=_parse_optional_bool(data.get("protocol_valid"), "protocol_valid"),
+                            compliance_layer=data.get("compliance_layer"),
+                            error_kind=data.get("error_kind"),
+                            notes=data.get("notes", ""),
+                        )
+                    except BudgetError:
+                        raise
+                    except ValueError as exc:
+                        raise TaskInputError(str(exc)) from exc
                     return _emit({"inserted": inserted, "call_id": call_id, "idempotency_key": idk})
                 if args.record_cmd == "outcome":
                     ledger.record_outcome(

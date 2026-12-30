@@ -392,6 +392,106 @@ class TestModelTiersRouting(unittest.TestCase):
             self.assertEqual(rec["policy_consistency"], "consistent")
             self.assertEqual(rec["active_policy_version"], before_version)
 
+    def test_cold_start_tie_break_is_order_invariant_and_honest_probs(self) -> None:
+        pol = copy.deepcopy(load_default_policy())
+        pol["system_mode"] = "observe"
+        pol["tunable"]["scheduler_mode"] = "off"
+        task = TaskSpec(
+            task_id="tie-break-order-check",
+            task_class="high_impact_decision",
+            risk_level="high",
+            reversible=False,
+            material_uncertainty=True,
+            deterministic_check_sufficient=False,
+        )
+        cands_a = ["p/claude-a", "p/gpt-b", "p/gemini-c", "p/qwen-d"]
+        cands_b = list(reversed(cands_a))
+        cands_c = ["p/gemini-c", "p/qwen-d", "p/claude-a", "p/gpt-b"]
+        dec_a = route_task(task, pol, available_models=cands_a, rng_seed=42)
+        dec_b = route_task(task, pol, available_models=cands_b, rng_seed=42)
+        dec_c = route_task(task, pol, available_models=cands_c, rng_seed=42)
+        self.assertEqual(dec_a.selected_models, dec_b.selected_models)
+        self.assertEqual(dec_a.selected_models, dec_c.selected_models)
+        # Deterministic selection must not emit fabricated proxy probabilities.
+        self.assertFalse(dec_a.is_exploration)
+        self.assertEqual(dec_a.selection_probabilities, {})
+        self.assertTrue(any("Missing measured latency coverage" in w for w in dec_a.warnings), dec_a.warnings)
+
+    def test_unified_open_health_and_strict_drift_exclusion_no_fallback(self) -> None:
+        from cost_aware_router.scheduler import plan_assignment
+
+        pol = self._policy_with_tiers(system_mode="assist")
+        task = TaskSpec(
+            task_id="strict-irrev",
+            task_class="refactor",
+            risk_level="medium",
+            reversible=False,
+            material_uncertainty=True,
+            deterministic_check_sufficient=False,
+        )
+        profiles = {
+            "prov/gpt-flagship": {
+                "calibration_status": "calibrated",
+                "effective_sample_size": 25.0,
+                "drift_detected": True,
+                "latency": {"effective_ms": 1000, "health": "healthy", "samples": 10},
+                "by_role": {"reviewer": {"bayesian_mean": 0.9, "credible_lower": 0.8}},
+            },
+            "prov/claude-flagship": {
+                "calibration_status": "calibrated",
+                "effective_sample_size": 25.0,
+                "drift_detected": False,
+                "latency": {"effective_ms": 1500, "health": "open", "samples": 10},
+                "by_role": {"reviewer": {"bayesian_mean": 0.9, "credible_lower": 0.8}},
+            },
+        }
+        cands = list(profiles.keys())
+        dec = route_task(task, pol, available_models=cands, capability_profiles=profiles)
+        plan = plan_assignment(dec.roles, cands, profiles, task, pol, rng_seed=0)
+        # Both routing.py and scheduler.py must hard-exclude drifted (on irreversible strict task)
+        # and open-health models without falling back to them.
+        self.assertEqual(dec.selected_models, [])
+        self.assertFalse(dec.execution_allowed)
+        self.assertEqual(dec.execution_path, "blocked")
+        self.assertEqual(dec.excluded_models.get("prov/gpt-flagship"), "drift_detected_on_irreversible")
+        self.assertEqual(dec.excluded_models.get("prov/claude-flagship"), "health_open")
+        self.assertTrue(any("no fallback" in w for w in dec.warnings), dec.warnings)
+        self.assertEqual(plan["excluded"].get("prov/gpt-flagship"), "drift_detected_on_irreversible")
+        self.assertEqual(plan["excluded"].get("prov/claude-flagship"), "health_open")
+        self.assertTrue(all(m is None for m in plan["selected_models"]))
+
+    def test_pricing_prior_and_strict_uncalibrated_warning_in_routing(self) -> None:
+        pol = self._policy_with_tiers(system_mode="assist")
+        pol["tunable"]["scheduler_mode"] = "shadow"
+        pol["pricing"] = {
+            "version": "test-pricing",
+            "models": {
+                "prov/gpt-flagship": {"input_per_1m_usd": 10.0, "output_per_1m_usd": 50.0},
+                "prov/claude-flagship": {"input_per_1m_usd": 8.0, "output_per_1m_usd": 40.0},
+            },
+        }
+        task = TaskSpec(
+            task_id="prior-warn",
+            task_class="high_impact_decision",
+            risk_level="high",
+            reversible=False,
+            material_uncertainty=True,
+            deterministic_check_sufficient=False,
+        )
+        dec = route_task(
+            task,
+            pol,
+            available_models=["prov/gpt-flagship", "prov/claude-flagship"],
+            capability_profiles={},
+        )
+        self.assertEqual(dec.selection_probabilities, {})
+        self.assertTrue(any("pricing_prior" in w and "NOT billed cost" in w for w in dec.warnings), dec.warnings)
+        self.assertTrue(any("Missing measured latency coverage" in w for w in dec.warnings), dec.warnings)
+        self.assertTrue(
+            any("scheduler_mode='active' blocks uncalibrated" in w for w in dec.warnings),
+            dec.warnings,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

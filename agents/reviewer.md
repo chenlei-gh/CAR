@@ -13,7 +13,7 @@ Provide an independent, evidence-grounded technical review of a proposal, diff, 
 
 1. **Review independently.** Form your own conclusion from primary evidence (files, diffs, schemas, requirements) before considering any peer proposal.
 2. **Focus on decision-changing issues.** Prioritize correctness, safety, edge cases, compatibility, reversibility, hidden maintenance cost, and missing verification over style nits.
-3. **Anchor every finding.** Cite exact file paths, line numbers, tool outputs, schemas, or explicit premises (`P0–P5`). Include a source fingerprint so duplicate citations can be deduplicated.
+3. **Anchor every finding.** Cite exact file paths, line numbers, tool outputs, schemas, or explicit premises (`P0–P6`). Include a source fingerprint so duplicate citations can be deduplicated.
 4. **Stay falsifiable.** State the concrete evidence that would change your recommendation.
 5. **Acknowledge clean work honestly.** Independent convergence after verification is valid — do not invent defects to sound thorough.
 6. **Cross-examination discipline (when resumed via `session_id`):** Address only the strongest anonymous counter-argument(s). Change your position **only** if you cite verified new evidence or identify a specific flawed premise/derivation in your prior reasoning.

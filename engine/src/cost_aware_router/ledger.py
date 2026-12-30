@@ -11,6 +11,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -65,6 +66,18 @@ EXPERIENCE_ERROR_KINDS = (
     "other",
 )
 EXPERIENCE_CONTEXT_BUCKETS = ("small", "medium", "large", "xlarge")
+
+CALL_STATUSES = (
+    "completed",
+    "failed",
+    "timeout",
+    "skipped",
+    "unknown",
+    "error",
+    "rejected_before_send",
+    "failed_unbilled_confirmed",
+)
+TERMINAL_CALL_STATUSES = frozenset(s for s in CALL_STATUSES if s != "unknown")
 
 def provider_for_model_id(model_id: str) -> str:
     prefix, separator, _ = model_id.partition("/")
@@ -591,6 +604,7 @@ class Ledger:
         self._conn.execute("PRAGMA foreign_keys = ON;")
         if not read_only:
             self._conn.execute("PRAGMA journal_mode = WAL;")
+            self._conn.execute("PRAGMA synchronous = FULL;")
             self.init_schema()
 
     @contextmanager
@@ -1249,6 +1263,43 @@ class Ledger:
         notes: str = "",
     ) -> bool:
         """Insert a model call idempotently. Returns False if idempotency_key already exists."""
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError("task_id must be a non-empty string")
+        if not isinstance(role, str) or role not in AGENT_ROLES:
+            raise ValueError(f"role must be one of {AGENT_ROLES} (got {role!r})")
+        if not isinstance(phase, str) or not phase.strip():
+            raise ValueError("phase must be a non-empty string")
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise ValueError("model_id must be a non-empty string")
+        if not isinstance(status, str) or status not in CALL_STATUSES:
+            raise ValueError(f"status must be one of {CALL_STATUSES} (got {status!r})")
+        if selection_probability is not None:
+            if (
+                isinstance(selection_probability, bool)
+                or not isinstance(selection_probability, (int, float))
+                or not math.isfinite(selection_probability)
+                or selection_probability < 0.0
+                or selection_probability > 1.0
+            ):
+                raise ValueError(
+                    f"selection_probability must be a finite number in [0, 1] (got {selection_probability!r})"
+                )
+        for field_name, value in (
+            ("input_tokens", input_tokens),
+            ("output_tokens", output_tokens),
+            ("reasoning_tokens", reasoning_tokens),
+            ("cached_tokens", cached_tokens),
+            ("latency_ms", latency_ms),
+        ):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+                raise ValueError(f"{field_name} must be a non-negative integer (got {value!r})")
+        if not isinstance(is_exploration, bool):
+            raise ValueError(f"is_exploration must be a bool (got {is_exploration!r})")
+        if not isinstance(cost_is_estimated, bool):
+            raise ValueError(f"cost_is_estimated must be a bool (got {cost_is_estimated!r})")
+        if protocol_valid is not None and not isinstance(protocol_valid, bool):
+            raise ValueError(f"protocol_valid must be a bool or None (got {protocol_valid!r})")
+        notes = "" if notes is None else str(notes)
         assert_no_secret(notes, "notes")
         if cost_usd is not None and not _is_non_negative_number(cost_usd):
             raise BudgetError(f"cost_usd must be a finite non-negative number (got {cost_usd!r})")
@@ -1600,12 +1651,31 @@ class Ledger:
     def list_held_reservations(self) -> List[Dict[str, Any]]:
         rows = self._conn.execute(
             """
-            SELECT * FROM budget_reservations
-            WHERE status IN ('in_flight', 'held_pending_reconciliation')
-            ORDER BY updated_at ASC
+            SELECT br.*, c.call_id AS _joined_call_id, c.status AS call_state
+            FROM budget_reservations br
+            LEFT JOIN calls c ON c.call_id = br.call_id
+            WHERE br.status IN ('in_flight', 'held_pending_reconciliation')
+            ORDER BY br.updated_at ASC
             """
         ).fetchall()
-        return [dict(r) for r in rows]
+        results: List[Dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            joined_call_id = item.pop("_joined_call_id", None)
+            explicit = item.get("reservation_class")
+            if not (isinstance(explicit, str) and explicit.strip()):
+                if item.get("status") == "held_pending_reconciliation":
+                    item["reservation_class"] = "held_pending"
+                elif item.get("call_id") is None:
+                    item["reservation_class"] = "orphaned_unlinked"
+                elif joined_call_id is None:
+                    item["reservation_class"] = "orphaned_missing_call"
+                elif item.get("call_state") in TERMINAL_CALL_STATUSES:
+                    item["reservation_class"] = "orphaned_terminal_call"
+                else:
+                    item["reservation_class"] = "in_progress_linked"
+            results.append(item)
+        return results
 
     def log_audit(
         self,
@@ -3129,16 +3199,7 @@ class Ledger:
             model_id = str(att.get("model_id") or "unknown").strip()
             if not is_valid_experience_model_id(model_id):
                 raise ValueError(f"attempts[{idx}].model_id is invalid: {model_id!r}")
-            allowed_statuses = (
-                "completed",
-                "failed",
-                "timeout",
-                "skipped",
-                "unknown",
-                "error",
-                "rejected_before_send",
-                "failed_unbilled_confirmed",
-            )
+            allowed_statuses = CALL_STATUSES
             status = str(att.get("status") or "").strip()
             if status not in allowed_statuses:
                 raise ValueError(f"attempts[{idx}].status must be one of {allowed_statuses}")

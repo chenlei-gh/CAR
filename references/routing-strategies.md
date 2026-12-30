@@ -22,6 +22,8 @@ Assess only the axes relevant to the decision:
 
 `high_stakes` strengthens verification and authorization requirements; it does **not** automatically mean selecting the most expensive model.
 
+> **Qualitative strategy tiers, not the engine enumeration.** `simple`/`standard`/`complex`/`high_stakes` are qualitative routing tiers that set path depth and verification strength. The engine CLI instead uses the flat `TASK_CLASSES` enumeration (`engine/src/cost_aware_router/models.py`): `simple_qa`, `simple_edit`, `standard_bugfix`, `complex_bugfix`, `refactor_large`, `arch_decision`, `research`, `high_impact_decision`, `parallel_modules`, `conflict_resolution`. The two are not 1:1; an approximate correspondence is `simple` ≈ `simple_qa`/`simple_edit`; `standard` ≈ `standard_bugfix`; `complex` ≈ `complex_bugfix`/`refactor_large`/`arch_decision`/`research`/`parallel_modules`/`conflict_resolution`. `high_stakes` is a risk overlay (typically `high_impact_decision`): any class should be handled as `high_stakes` — stronger verification and authorization — when impact is high or the work is hard to reverse.
+
 ## 2. Skill-First Routing
 
 Prefer matching domain skills and deterministic tools before escalating to a stronger model. A missing domain procedure is not a model capability failure.
@@ -43,10 +45,7 @@ For complex tasks, route distinct execution phases independently when their capa
 
 ### Split Decision (Required for Large Tasks)
 
-- Explicitly assess splitting. Default to splitting independent work; stay unsplit only for a stated coupling, overhead, risk, or authorization reason.
-- Keep lightweight lookups on L1. Two or more independent deep-research questions default to L3 parallel `read_only` researchers returning concise cited summaries.
-- Fix contracts/interfaces, ownership, and acceptance criteria before parallel implementation; assign disjoint files/resources. The parent integrates and verifies, with independent review according to risk.
-- Set least-privilege access and explicit budget, delegation-depth, and concurrency limits (normally depth **1**, at most **3 concurrent subagents**).
+See `../SKILL.md` → "Decision Checkpoint" (Explore / Implement / Reassess & Stall) and "Hard Rules" (bounds: depth **1**, at most **3 concurrent subagents**, least-privilege) for the authoritative split, dispatch, and recovery rules. Always assess splitting for large tasks; default to splitting independent work and stay unsplit only for a stated coupling, overhead, risk, or authorization reason.
 
 | Phase | Primary Capabilities | Typical Route |
 |---|---|---|

@@ -9,7 +9,7 @@ Use this guide when considering or executing L2 (single subagent), L3 (parallel 
 - **Use L3 parallel subagents** for genuinely independent, non-trivial reasoning or execution with non-overlapping resources. Two or more independent deep-research questions default to parallel `read_only` researchers returning concise cited summaries, unless a stated split exception applies.
 - **Use L4 external agent** only when configured, authorized, and offering a material capability (required tool, modality, or isolated runtime) unavailable natively.
 
-Assess splitting for every large task. Default to splitting independent work; stay unsplit only for a stated coupling, overhead, risk, or authorization reason. Set least-privilege access and explicit budget, delegation-depth, and concurrency limits for every delegation; normally use depth **1** and at most **3 concurrent subagents**.
+Assess splitting for every large task; default to splitting independent work and stay unsplit only for a stated coupling, overhead, risk, or authorization reason. Split defaults, L1-vs-L3 research routing, parallel write gating, and delegation bounds (depth **1**, ≤ **3 concurrent subagents**, least-privilege) follow `../SKILL.md` → "Decision Checkpoint" and "Hard Rules" as the single source of truth.
 
 ### Good vs Bad Parallel Splits
 - **Good:** independent investigation of separate technical options; separate test design and code review (with read-only scopes); disjoint module edits with fixed contracts.
@@ -42,7 +42,7 @@ Include:
 
 The **parent agent** remains responsible for integration, conflict resolution, verification, and the final user response.
 
-After a phase change, stall, or confirmed compaction, preserve verified results and schedule only unfinished or unverified work. Do not restart completed tasks or repeat stalled probes without new evidence.
+Recovery after a phase change, stall, or confirmed compaction follows `../SKILL.md` → "Decision Checkpoint" (Reassess & Stall); preserve verified results and re-plan only unfinished or unverified work.
 
 ## 4. Resolving Multi-Agent Disagreements
 
