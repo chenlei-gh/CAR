@@ -312,6 +312,10 @@ def _inspect_snapshot(
     schema_info = ledger.inspect_schema_compatibility()
     incomplete = ledger.list_incomplete_tasks()
     held = ledger.list_held_reservations()
+    pending_samples = ledger.list_pending_samples()
+    stale_pending = [item for item in pending_samples if item.get("stale")]
+    tel_summary = ledger.summarize_telemetry_status()
+    unmatched_tel_threads = int(tel_summary.get("unmatched_threads_count", 0))
 
     recommendations: List[str] = []
     if not ok:
@@ -437,6 +441,18 @@ def _inspect_snapshot(
         recommendations.append(
             f"{len(incomplete)} task(s) are open or pending_verification; verify outcome before closing or counting toward stats."
         )
+    if stale_pending:
+        recommendations.append(
+            f"{len(stale_pending)} stale pending sample checkpoint(s) found; run 'car sample pending' and finalize or reconcile them."
+        )
+    elif pending_samples:
+        recommendations.append(
+            f"{len(pending_samples)} active pending sample checkpoint(s) awaiting final 'car sample record'."
+        )
+    if unmatched_tel_threads > 0:
+        recommendations.append(
+            f"{unmatched_tel_threads} imported host telemetry thread(s) have no linked CAR task; run 'car telemetry reconcile' to audit coverage."
+        )
 
     # A run's aggregate status can mask other item states. Never include payloads or results.
     placeholders = ', '.join('?' for _ in _EXPERIMENT_ACTIONS)
@@ -465,6 +481,7 @@ def _inspect_snapshot(
         or bool(held)
         or bool(statuses & {"cost_unreconciled", "cost_overrun"})
         or bool(mismatches)
+        or bool(stale_pending)
     )
 
     return {
@@ -483,6 +500,10 @@ def _inspect_snapshot(
         "active_policy_version": policy_version,
         "incomplete_task_count": len(incomplete),
         "incomplete_tasks": incomplete,
+        "pending_sample_count": len(pending_samples),
+        "stale_pending_sample_count": len(stale_pending),
+        "pending_samples": pending_samples,
+        "unmatched_telemetry_threads_count": unmatched_tel_threads,
         "held_reservation_count": len(held),
         "held_reservations": held,
         "orphaned_count": orphaned_count,

@@ -42,6 +42,9 @@ from .models import (
     EXECUTION_MODES,
     OUTCOME_STATUSES,
     RISK_LEVELS,
+    SAMPLE_KINDS,
+    SAMPLE_PROVENANCES,
+    SYNTHETIC_SAMPLE_KINDS,
     TASK_CLASSES,
     VERIFICATION_TYPES,
     BudgetSnapshot,
@@ -422,6 +425,36 @@ CREATE TABLE IF NOT EXISTS autonomy_decisions (
     model_ids_json TEXT NOT NULL DEFAULT '[]',
     notes TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS host_telemetry_events (
+    event_key TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    thread_id TEXT,
+    parent_thread_id TEXT,
+    prompt_id TEXT,
+    model TEXT,
+    model_provider TEXT,
+    canonical_model_id TEXT,
+    attempt INTEGER,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_creation_tokens INTEGER,
+    turn_time_ms INTEGER,
+    status TEXT,
+    depth INTEGER,
+    is_resumed INTEGER,
+    cost_usd REAL,
+    session_anchor TEXT NOT NULL,
+    line_no INTEGER NOT NULL,
+    imported_at TEXT NOT NULL,
+    linked_task_id TEXT,
+    linked_call_id TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_host_tel_thread ON host_telemetry_events(thread_id);
+CREATE INDEX IF NOT EXISTS idx_host_tel_type ON host_telemetry_events(event_type);
 
 """
 
@@ -3153,12 +3186,198 @@ class Ledger:
             )
         return results
 
+    PENDING_SAMPLE_PREFIX = "sample_pending:"
+
+    def begin_sample(
+        self,
+        *,
+        task: Dict[str, Any],
+        expected_attempts: Optional[int] = None,
+        known_attempt_ids: Optional[Sequence[str]] = None,
+        autonomy_decision_ids: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """Register or update a pending sample checkpoint before work/dispatch completes.
+
+        Uses the existing ``checkpoints`` table (prefix ``sample_pending:``) so interrupted
+        or forgotten tasks surface in ``car sample pending`` and ``car recover``.
+        """
+        if not isinstance(task, dict):
+            raise ValueError("task must be an object")
+        task_id = str(task.get("task_id") or "").strip()
+        if not task_id:
+            raise ValueError("task.task_id is required")
+        task_class = str(task.get("task_class") or "").strip()
+        if task_class not in TASK_CLASSES:
+            raise ValueError(f"task.task_class must be one of {TASK_CLASSES}")
+        sample_kind = str(task.get("sample_kind") or "real").strip()
+        if sample_kind not in SAMPLE_KINDS:
+            raise ValueError(f"task.sample_kind must be one of {SAMPLE_KINDS}")
+        if expected_attempts is not None and (type(expected_attempts) is not int or expected_attempts < 1):
+            raise ValueError("expected_attempts must be a positive integer")
+        existing_task = self._conn.execute(
+            "SELECT status FROM tasks WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        if existing_task is not None and str(existing_task["status"]) == "closed":
+            raise ValueError(f"Task '{task_id}' is already closed; cannot reopen pending sample")
+
+        host_thread_id = task.get("host_thread_id")
+        if host_thread_id is not None:
+            host_thread_id = str(host_thread_id).strip() or None
+
+        attempt_ids = sorted({str(x).strip() for x in (known_attempt_ids or ()) if str(x).strip()})
+        decision_ids = sorted({str(x).strip() for x in (autonomy_decision_ids or ()) if str(x).strip()})
+        ck_key = f"{self.PENDING_SAMPLE_PREFIX}{task_id}"
+        existing_ck = self.get_checkpoint(ck_key)
+        now = utc_now_iso()
+        if existing_ck is not None and existing_ck.get("stage") == "pending":
+            prev = dict(existing_ck.get("payload") or {})
+            started_at = prev.get("started_at") or now
+            merged_attempts = sorted(set(prev.get("known_attempt_ids") or ()) | set(attempt_ids))
+            merged_decisions = sorted(set(prev.get("autonomy_decision_ids") or ()) | set(decision_ids))
+            eff_expected = expected_attempts if expected_attempts is not None else prev.get("expected_attempts")
+            eff_host_tid = host_thread_id or prev.get("host_thread_id")
+            created = False
+        else:
+            started_at = now
+            merged_attempts = attempt_ids
+            merged_decisions = decision_ids
+            eff_expected = expected_attempts
+            eff_host_tid = host_thread_id
+            created = True
+
+        payload = {
+            "task_id": task_id,
+            "task_class": task_class,
+            "sample_kind": sample_kind,
+            "is_synthetic": sample_kind in SYNTHETIC_SAMPLE_KINDS,
+            "host_thread_id": eff_host_tid,
+            "expected_attempts": eff_expected,
+            "known_attempt_ids": merged_attempts,
+            "autonomy_decision_ids": merged_decisions,
+            "started_at": started_at,
+        }
+        assert_no_secret_in_value(payload, "sample_pending.payload")
+        self.save_checkpoint(ck_key, task_id, "pending", payload)
+        return {
+            "checkpoint_key": ck_key,
+            "task_id": task_id,
+            "stage": "pending",
+            "created": created,
+            **payload,
+        }
+
+    def list_pending_samples(self, *, stale_after_seconds: int = 3600) -> List[Dict[str, Any]]:
+        """List unclosed ``sample_pending:*`` checkpoints with age and autonomy gap info."""
+        if stale_after_seconds < 0:
+            raise ValueError("stale_after_seconds must be >= 0")
+        has_ck = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='checkpoints'"
+        ).fetchone() is not None
+        if not has_ck:
+            return []
+        rows = self._conn.execute(
+            "SELECT checkpoint_key, task_id, stage, payload_json, updated_at "
+            "FROM checkpoints WHERE checkpoint_key LIKE ? AND stage = 'pending' "
+            "ORDER BY updated_at ASC",
+            (f"{self.PENDING_SAMPLE_PREFIX}%",),
+        ).fetchall()
+        now = datetime.now(timezone.utc)
+        has_auto = self._autonomy_decisions_table_exists()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            tid = str(r["task_id"])
+            try:
+                payload = json.loads(r["payload_json"]) if r["payload_json"] else {}
+                if not isinstance(payload, dict):
+                    payload = {}
+            except json.JSONDecodeError:
+                payload = {}
+            started_raw = payload.get("started_at") or r["updated_at"]
+            age_seconds: Optional[float] = None
+            try:
+                dt = _parse_iso_utc_strict(started_raw, "started_at")
+                age_seconds = max(0.0, (now - dt).total_seconds())
+            except ValueError:
+                age_seconds = None
+            recorded_calls = self._conn.execute(
+                "SELECT COUNT(*) FROM calls WHERE task_id = ?", (tid,)
+            ).fetchone()[0]
+            decision_ids = [str(x) for x in (payload.get("autonomy_decision_ids") or [])]
+            missing_decisions: List[str] = []
+            if has_auto:
+                for did in decision_ids:
+                    drow = self._conn.execute(
+                        "SELECT outcome FROM autonomy_decisions WHERE decision_id = ?", (did,)
+                    ).fetchone()
+                    if drow is None or str(drow["outcome"]) == "unverified":
+                        missing_decisions.append(did)
+                unv_rows = self._conn.execute(
+                    "SELECT decision_id FROM autonomy_decisions WHERE task_id = ? AND outcome = 'unverified'",
+                    (tid,),
+                ).fetchall()
+                for urow in unv_rows:
+                    udid = str(urow["decision_id"])
+                    if udid not in missing_decisions:
+                        missing_decisions.append(udid)
+            else:
+                missing_decisions = list(decision_ids)
+            stale = age_seconds is not None and age_seconds >= stale_after_seconds
+            out.append(
+                {
+                    "checkpoint_key": str(r["checkpoint_key"]),
+                    "task_id": tid,
+                    "task_class": payload.get("task_class"),
+                    "sample_kind": payload.get("sample_kind", "real"),
+                    "host_thread_id": payload.get("host_thread_id"),
+                    "expected_attempts": payload.get("expected_attempts"),
+                    "known_attempt_ids": payload.get("known_attempt_ids", []),
+                    "recorded_calls_count": int(recorded_calls),
+                    "autonomy_decision_ids": decision_ids,
+                    "missing_autonomy_decisions": missing_decisions,
+                    "started_at": started_raw,
+                    "updated_at": str(r["updated_at"]),
+                    "age_seconds": round(age_seconds, 2) if age_seconds is not None else None,
+                    "stale": stale,
+                }
+            )
+        return out
+
+    def _find_unresolved_autonomy_decisions(
+        self, task_id: str, extra_decision_ids: Sequence[str] = ()
+    ) -> List[str]:
+        unresolved: List[str] = []
+        has_auto = self._autonomy_decisions_table_exists()
+        for did in extra_decision_ids:
+            did_s = str(did).strip()
+            if not did_s:
+                continue
+            if not has_auto:
+                if did_s not in unresolved:
+                    unresolved.append(did_s)
+                continue
+            drow = self._conn.execute(
+                "SELECT outcome FROM autonomy_decisions WHERE decision_id = ?", (did_s,)
+            ).fetchone()
+            if drow is None or str(drow["outcome"]) == "unverified":
+                if did_s not in unresolved:
+                    unresolved.append(did_s)
+        if has_auto:
+            for row in self._conn.execute(
+                "SELECT decision_id FROM autonomy_decisions WHERE task_id = ? AND outcome = 'unverified'",
+                (task_id,),
+            ).fetchall():
+                udid = str(row["decision_id"])
+                if udid not in unresolved:
+                    unresolved.append(udid)
+        return unresolved
+
     def record_sample(
         self,
         *,
         task: Dict[str, Any],
         attempts: Optional[Sequence[Dict[str, Any]]] = None,
         expected_attempts: Optional[int] = None,
+        require_autonomy_resolved: bool = False,
         outcome: Optional[Dict[str, Any]] = None,
         attributions: Optional[Sequence[Dict[str, Any]]] = None,
         policy_version: str = "v1",
@@ -3201,7 +3420,33 @@ class Ledger:
         assert_no_secret(summary, "task.summary")
         raw_meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
         metadata = dict(raw_meta)
-        metadata.setdefault("sampling_source", "car_sample_record")
+        sample_kind_raw = task.get("sample_kind")
+        if sample_kind_raw is None:
+            sample_kind_raw = metadata.get("sample_kind", "real")
+        sample_kind = str(sample_kind_raw).strip()
+        if sample_kind not in SAMPLE_KINDS:
+            raise ValueError(f"task.sample_kind must be one of {SAMPLE_KINDS}")
+        provenance_raw = task.get("provenance")
+        if provenance_raw is None:
+            provenance_raw = metadata.get("provenance", "car_sample_record")
+        provenance = str(provenance_raw).strip()
+        if provenance not in SAMPLE_PROVENANCES:
+            raise ValueError(f"task.provenance must be one of {SAMPLE_PROVENANCES}")
+        is_synthetic_raw = task.get("is_synthetic")
+        if is_synthetic_raw is not None and not isinstance(is_synthetic_raw, bool):
+            raise ValueError("task.is_synthetic must be a boolean")
+        is_synthetic = bool(is_synthetic_raw) if is_synthetic_raw is not None else (sample_kind in SYNTHETIC_SAMPLE_KINDS)
+        if sample_kind in SYNTHETIC_SAMPLE_KINDS:
+            is_synthetic = True
+        metadata["sample_kind"] = sample_kind
+        metadata["provenance"] = provenance
+        metadata["is_synthetic"] = is_synthetic
+        metadata.setdefault("sampling_source", provenance)
+        host_thread_id = task.get("host_thread_id") or metadata.get("host_thread_id")
+        if host_thread_id is not None:
+            host_thread_id = str(host_thread_id).strip()
+            if host_thread_id:
+                metadata["host_thread_id"] = host_thread_id
         assert_no_secret_in_value(metadata, "task.metadata")
         candidate_models = task.get("candidate_models")
         if candidate_models is not None and not isinstance(candidate_models, list):
@@ -3609,6 +3854,40 @@ class Ledger:
                 )
                 attrs_inserted += 1
 
+            ck_key = f"{self.PENDING_SAMPLE_PREFIX}{task_id}"
+            pending_ck = self.get_checkpoint(ck_key)
+            ck_decision_ids: List[str] = []
+            ck_expected: Optional[int] = None
+            if pending_ck is not None and pending_ck.get("stage") == "pending":
+                ck_payload = pending_ck.get("payload") if isinstance(pending_ck.get("payload"), dict) else {}
+                ck_decision_ids = [str(x) for x in (ck_payload.get("autonomy_decision_ids") or [])]
+                if isinstance(ck_payload.get("expected_attempts"), int):
+                    ck_expected = int(ck_payload["expected_attempts"])
+            missing_autonomy = self._find_unresolved_autonomy_decisions(task_id, ck_decision_ids)
+            if require_autonomy_resolved and missing_autonomy:
+                raise ValueError(
+                    f"Unresolved or missing autonomy decisions for task '{task_id}': {missing_autonomy}"
+                )
+            total_calls_for_task = int(
+                self._conn.execute("SELECT COUNT(*) FROM calls WHERE task_id = ?", (task_id,)).fetchone()[0]
+            )
+            pending_closed = False
+            if pending_ck is not None and pending_ck.get("stage") == "pending" and outcome is not None:
+                eff_exp = expected_attempts if expected_attempts is not None else ck_expected
+                if eff_exp is None or total_calls_for_task >= eff_exp:
+                    closed_payload = dict(pending_ck.get("payload") or {})
+                    closed_payload.update(
+                        {
+                            "closed_at": utc_now_iso(),
+                            "calls_total": total_calls_for_task,
+                            "outcome_status": outcome_status,
+                            "verification_type": effective_vtype,
+                            "missing_autonomy_decisions": missing_autonomy,
+                        }
+                    )
+                    self.save_checkpoint(ck_key, task_id, "closed", closed_payload)
+                    pending_closed = True
+
         return {
             "task_id": task_id,
             "calls_inserted": calls_inserted,
@@ -3619,40 +3898,202 @@ class Ledger:
             "attributions_inserted": attrs_inserted,
             "attributions_skipped_duplicate": attrs_skipped_duplicate,
             "attributions_skipped_reasons": attribution_skipped_reasons,
+            "missing_autonomy_decisions": missing_autonomy,
+            "pending_checkpoint_closed": pending_closed,
         }
 
     @staticmethod
-    def collection_health(rows: Sequence[sqlite3.Row], task_count: int) -> Dict[str, Any]:
+    def _row_val(row: Any, key: str, default: Any = None) -> Any:
+        if isinstance(row, dict):
+            return row.get(key, default)
+        try:
+            return row[key]
+        except Exception:
+            return default
+
+    @classmethod
+    def collection_health(
+        cls,
+        rows: Sequence[Any],
+        task_count: int,
+        *,
+        task_meta_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+        outcome_vtype_by_task: Optional[Dict[str, str]] = None,
+        trusted_attr_tasks: Optional[set] = None,
+        linked_telemetry_call_ids: Optional[set] = None,
+        linked_telemetry_task_ids: Optional[set] = None,
+        pending_samples: Optional[Sequence[Dict[str, Any]]] = None,
+        unverified_autonomy_count: int = 0,
+        telemetry_summary: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         now = datetime.now(timezone.utc)
         latest = None
         day = week = invalid = 0
+        tmeta = task_meta_by_id or {}
+        ovtypes = outcome_vtype_by_task or {}
+        attr_tasks = trusted_attr_tasks or set()
+        tel_calls = linked_telemetry_call_ids or set()
+        tel_tasks = linked_telemetry_task_ids or set()
+        pend = list(pending_samples or ())
+
+        by_sample_kind: Counter[str] = Counter()
+        by_credibility: Counter[str] = Counter()
+        real_rows: List[Any] = []
+        synthetic_count = 0
+
         for row in rows:
             try:
-                stamp = _parse_iso_utc_strict(row["created_at"], "created_at")
+                stamp = _parse_iso_utc_strict(cls._row_val(row, "created_at"), "created_at")
             except ValueError:
                 invalid += 1
-                continue
-            if stamp > now:
-                invalid += 1
-                continue
-            latest = max(stamp, latest) if latest else stamp
-            day += now - stamp <= timedelta(days=1)
-            week += now - stamp <= timedelta(days=7)
-        main_tasks = {r["task_id"] for r in rows if r["role"] == "orchestrator" and r["status"] != "skipped"}
-        counts = {k: sum(r[k] is not None for r in rows) for k in ("input_tokens", "output_tokens", "latency_ms")}
-        counts["non_estimated_cost_usd"] = sum(r["cost_usd"] is not None and not r["cost_is_estimated"] for r in rows)
+            else:
+                if stamp > now:
+                    invalid += 1
+                else:
+                    latest = max(stamp, latest) if latest else stamp
+                    day += now - stamp <= timedelta(days=1)
+                    week += now - stamp <= timedelta(days=7)
+
+            tid = str(cls._row_val(row, "task_id") or "")
+            cid = str(cls._row_val(row, "call_id") or "")
+            mid = str(cls._row_val(row, "model_id") or "unknown")
+            meta = tmeta.get(tid, {})
+            skind = str(meta.get("sample_kind") or "unknown")
+            if skind not in SAMPLE_KINDS:
+                skind = "unknown"
+            is_syn = bool(meta.get("is_synthetic", False)) or skind in SYNTHETIC_SAMPLE_KINDS
+            by_sample_kind[skind] += 1
+
+            if is_syn:
+                tier = "synthetic_excluded"
+                synthetic_count += 1
+            else:
+                real_rows.append(row)
+                has_host = (cid and cid in tel_calls) or (tid and tid in tel_tasks)
+                vt = ovtypes.get(tid, "none")
+                if has_host:
+                    tier = "verified_host_telemetry"
+                elif vt in ("deterministic", "human") and mid != "unknown" and tid in attr_tasks:
+                    tier = "verified_task_record"
+                else:
+                    tier = "unverified_task_record"
+            by_credibility[tier] += 1
+
+        main_tasks = {
+            cls._row_val(r, "task_id")
+            for r in rows
+            if cls._row_val(r, "role") == "orchestrator" and cls._row_val(r, "status") != "skipped"
+        }
+        tasks_without_orch = max(0, task_count - len(main_tasks))
+        counts = {
+            k: sum(cls._row_val(r, k) is not None for r in rows)
+            for k in ("input_tokens", "output_tokens", "latency_ms")
+        }
+        counts["non_estimated_cost_usd"] = sum(
+            cls._row_val(r, "cost_usd") is not None and not cls._row_val(r, "cost_is_estimated", False)
+            for r in rows
+        )
+        real_counts = {
+            k: sum(cls._row_val(r, k) is not None for r in real_rows)
+            for k in ("input_tokens", "output_tokens", "latency_ms")
+        }
+        real_counts["non_estimated_cost_usd"] = sum(
+            cls._row_val(r, "cost_usd") is not None and not cls._row_val(r, "cost_is_estimated", False)
+            for r in real_rows
+        )
+
+        # Heuristic naming-pattern hint ONLY (never silently reclassifies historical rows as test data).
+        prefix_counts: Counter[str] = Counter()
+        for tid in tmeta:
+            parts = tid.split("-")
+            if len(parts) >= 2 and parts[-1].isdigit():
+                prefix_counts["-".join(parts[:-1])] += 1
+        batch_prefix_hints = [
+            {"prefix": pref, "task_count": cnt, "note": "heuristic_review_hint_not_classified"}
+            for pref, cnt in sorted(prefix_counts.items())
+            if cnt >= 5
+        ]
+
+        stale_pending = sum(1 for item in pend if item.get("stale"))
+        warnings: List[str] = []
+        if not rows:
+            warnings.append("no_records")
+        elif day == 0:
+            warnings.append("no_recent_records_24h")
+
+        anomalies: List[str] = list(warnings)
+        if stale_pending > 0:
+            anomalies.append("stale_pending_samples")
+        if tasks_without_orch > 0:
+            anomalies.append("tasks_missing_orchestrator")
+        if unverified_autonomy_count > 0:
+            anomalies.append("unverified_autonomy_decisions")
+        if rows and counts["input_tokens"] == 0 and counts["output_tokens"] == 0:
+            anomalies.append("zero_token_coverage")
+        if rows and counts["latency_ms"] == 0:
+            anomalies.append("zero_latency_coverage")
+        if rows and counts["non_estimated_cost_usd"] == 0:
+            anomalies.append("zero_cost_coverage")
+        if telemetry_summary and telemetry_summary.get("total_events", 0) > 0:
+            if telemetry_summary.get("unmatched_threads_count", 0) > 0:
+                anomalies.append("unmatched_host_threads")
+            host_calls_verified: Optional[int] = int(telemetry_summary.get("matched_threads_count", 0))
+        else:
+            host_calls_verified = None
+
         return {
             "last_registered_at": latest.isoformat() if latest else None,
-            "last_24h": day, "last_7d": week, "invalid_or_future_timestamps": invalid,
-            "warnings": [] if day else ["no_records" if not rows else "no_recent_records_24h"],
-            "by_role": dict(Counter(r["role"] for r in rows)),
-            "by_status": dict(Counter(r["status"] for r in rows)),
-            "tasks_without_orchestrator": task_count - len(main_tasks),
-            "sample_key_count": sum(str(r["idempotency_key"]).startswith("sample:") for r in rows),
-            "host_calls_verified": None,
-            "estimated_cost_count": sum(r["cost_usd"] is not None and bool(r["cost_is_estimated"]) for r in rows),
+            "last_24h": day,
+            "last_7d": week,
+            "invalid_or_future_timestamps": invalid,
+            "warnings": warnings,
+            "anomalies": anomalies,
+            "by_role": dict(Counter(cls._row_val(r, "role") for r in rows)),
+            "by_status": dict(Counter(cls._row_val(r, "status") for r in rows)),
+            "by_sample_kind": dict(by_sample_kind),
+            "by_credibility_tier": dict(by_credibility),
+            "real_calls_total": len(real_rows),
+            "synthetic_calls_excluded": synthetic_count,
+            "tasks_without_orchestrator": tasks_without_orch,
+            "pending_samples_count": len(pend),
+            "stale_pending_samples_count": stale_pending,
+            "unverified_autonomy_decisions_count": int(unverified_autonomy_count),
+            "sample_key_count": sum(str(cls._row_val(r, "idempotency_key") or "").startswith("sample:") for r in rows),
+            "host_calls_verified": host_calls_verified,
+            "estimated_cost_count": sum(
+                cls._row_val(r, "cost_usd") is not None and bool(cls._row_val(r, "cost_is_estimated", False))
+                for r in rows
+            ),
             "field_counts": counts,
             "coverage": {k: n / len(rows) if rows else None for k, n in counts.items()},
+            "real_field_counts": real_counts,
+            "real_coverage": {k: n / len(real_rows) if real_rows else None for k, n in real_counts.items()},
+            "batch_prefix_hints": batch_prefix_hints,
+            "telemetry": (
+                {
+                    k: telemetry_summary[k]
+                    for k in (
+                        "total_events",
+                        "completions",
+                        "completions_with_usage",
+                        "turns",
+                        "timed_turns_count",
+                        "unique_threads",
+                        "unique_subagent_threads",
+                        "matched_threads_count",
+                        "unmatched_threads_count",
+                        "thread_coverage",
+                        "subagent_coverage",
+                        "token_totals",
+                        "cost_available",
+                        "per_completion_latency_available",
+                        "turn_time_ms_available",
+                    )
+                    if k in telemetry_summary
+                }
+                if telemetry_summary
+                else None
+            ),
         }
 
     def summarize_sampling_health(
@@ -3665,8 +4106,15 @@ class Ledger:
         measure unlogged host calls.
         """
         task_rows = self._conn.execute(
-            "SELECT task_id, status FROM tasks"
+            "SELECT task_id, status, metadata_json FROM tasks"
         ).fetchall()
+        task_meta_by_id: Dict[str, Dict[str, Any]] = {}
+        for tr in task_rows:
+            try:
+                tm = json.loads(tr["metadata_json"]) if tr["metadata_json"] else {}
+                task_meta_by_id[str(tr["task_id"])] = tm if isinstance(tm, dict) else {}
+            except json.JSONDecodeError:
+                task_meta_by_id[str(tr["task_id"])] = {}
         tasks_total = len(task_rows)
         task_status_counts: Dict[str, int] = {}
         for r in task_rows:
@@ -3674,7 +4122,7 @@ class Ledger:
             task_status_counts[st] = task_status_counts.get(st, 0) + 1
 
         call_rows = self._conn.execute(
-            "SELECT task_id, model_id, status, latency_ms, error_kind, role, created_at, "
+            "SELECT call_id, task_id, model_id, status, latency_ms, error_kind, role, created_at, "
             "idempotency_key, input_tokens, output_tokens, cost_usd, cost_is_estimated FROM calls"
         ).fetchall()
         calls_total = len(call_rows)
@@ -3894,7 +4342,25 @@ class Ledger:
 
         return {
             "scope": "registered_records_only",
-            "collection": self.collection_health(call_rows, tasks_total),
+            "collection": self.collection_health(
+                call_rows,
+                tasks_total,
+                task_meta_by_id=task_meta_by_id,
+                outcome_vtype_by_task={str(r["task_id"]): str(r["verification_type"]) for r in outcome_rows},
+                trusted_attr_tasks={
+                    str(r["task_id"])
+                    for r in attr_rows
+                    if str(r["task_id"]) in {str(o["task_id"]) for o in outcome_rows if str(o["verification_type"]) in ("deterministic", "human")}
+                    and bool(str(r["evidence_ref"] or "").strip())
+                    and str(r["model_id"]) != "unknown"
+                    and str(r["contribution"]) != "unknown"
+                },
+                linked_telemetry_call_ids=self._linked_telemetry_call_ids(),
+                linked_telemetry_task_ids=self._linked_telemetry_task_ids(),
+                pending_samples=self.list_pending_samples(),
+                unverified_autonomy_count=self._count_unverified_autonomy_decisions(),
+                telemetry_summary=self.summarize_telemetry_status(),
+            ),
             "available_models_count": len(avail_clean) if avail_clean else None,
             "observed_models_count": len(observed_models),
             "covered_models_count": len(covered_canonical) if avail_clean else None,
@@ -3948,6 +4414,267 @@ class Ledger:
             },
             "alias_matches": alias_matches,
             "unmapped_models": unmapped_models,
+        }
+
+    def _count_unverified_autonomy_decisions(self) -> int:
+        if not self._autonomy_decisions_table_exists():
+            return 0
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM autonomy_decisions WHERE outcome = 'unverified'"
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def host_telemetry_table_exists(self) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_telemetry_events'"
+            ).fetchone()
+            is not None
+        )
+
+    def ensure_telemetry_table(self) -> None:
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS host_telemetry_events (
+                event_key TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                thread_id TEXT,
+                parent_thread_id TEXT,
+                prompt_id TEXT,
+                model TEXT,
+                model_provider TEXT,
+                canonical_model_id TEXT,
+                attempt INTEGER,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                cache_creation_tokens INTEGER,
+                turn_time_ms INTEGER,
+                status TEXT,
+                depth INTEGER,
+                is_resumed INTEGER,
+                cost_usd REAL,
+                session_anchor TEXT NOT NULL,
+                line_no INTEGER NOT NULL,
+                imported_at TEXT NOT NULL,
+                linked_task_id TEXT,
+                linked_call_id TEXT
+            )
+            """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_host_tel_thread ON host_telemetry_events(thread_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_host_tel_type ON host_telemetry_events(event_type)"
+        )
+
+    def _linked_telemetry_call_ids(self) -> set:
+        if not self.host_telemetry_table_exists():
+            return set()
+        return {
+            str(r[0])
+            for r in self._conn.execute(
+                "SELECT DISTINCT linked_call_id FROM host_telemetry_events WHERE linked_call_id IS NOT NULL"
+            ).fetchall()
+        }
+
+    def _linked_telemetry_task_ids(self) -> set:
+        if not self.host_telemetry_table_exists():
+            return set()
+        return {
+            str(r[0])
+            for r in self._conn.execute(
+                "SELECT DISTINCT linked_task_id FROM host_telemetry_events WHERE linked_task_id IS NOT NULL"
+            ).fetchall()
+        }
+
+    def _task_host_thread_map(self) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+        rows = self._conn.execute("SELECT task_id, metadata_json FROM tasks").fetchall()
+        for r in rows:
+            try:
+                meta = json.loads(r["metadata_json"]) if r["metadata_json"] else {}
+            except json.JSONDecodeError:
+                continue
+            if isinstance(meta, dict) and meta.get("host_thread_id"):
+                out[str(meta["host_thread_id"]).strip()] = str(r["task_id"])
+        return out
+
+    def import_telemetry_events(self, events: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+        """Idempotently insert sanitized host telemetry events into ``host_telemetry_events``."""
+        assert_no_secret_in_value(list(events), "host_telemetry_events")
+        inserted = 0
+        skipped = 0
+        with self.transaction():
+            self.ensure_telemetry_table()
+            for ev in events:
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO host_telemetry_events (
+                        event_key, source, event_type, thread_id, parent_thread_id, prompt_id,
+                        model, model_provider, canonical_model_id, attempt,
+                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                        turn_time_ms, status, depth, is_resumed, cost_usd,
+                        session_anchor, line_no, imported_at, linked_task_id, linked_call_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ev["event_key"],
+                        ev["source"],
+                        ev["event_type"],
+                        ev.get("thread_id"),
+                        ev.get("parent_thread_id"),
+                        ev.get("prompt_id"),
+                        ev.get("model"),
+                        ev.get("model_provider"),
+                        ev.get("canonical_model_id"),
+                        ev.get("attempt"),
+                        ev.get("input_tokens"),
+                        ev.get("output_tokens"),
+                        ev.get("cache_read_tokens"),
+                        ev.get("cache_creation_tokens"),
+                        ev.get("turn_time_ms"),
+                        ev.get("status"),
+                        ev.get("depth"),
+                        ev.get("is_resumed"),
+                        None,
+                        ev["session_anchor"],
+                        int(ev["line_no"]),
+                        ev["imported_at"],
+                        ev.get("linked_task_id"),
+                        ev.get("linked_call_id"),
+                    ),
+                )
+                if cur.rowcount > 0:
+                    inserted += 1
+                else:
+                    skipped += 1
+        return {"inserted": inserted, "skipped_duplicate": skipped}
+
+    def summarize_telemetry_status(self) -> Dict[str, Any]:
+        """Read-only summary of imported host telemetry and thread linkage."""
+        from .telemetry import summarize_telemetry_rows
+
+        if not self.host_telemetry_table_exists():
+            return summarize_telemetry_rows([])
+        rows = self._conn.execute("SELECT * FROM host_telemetry_events").fetchall()
+        tmap = self._task_host_thread_map()
+        return summarize_telemetry_rows(rows, linked_thread_ids=set(tmap.keys()))
+
+    def reconcile_telemetry(
+        self,
+        *,
+        links: Optional[Sequence[Dict[str, Optional[str]]]] = None,
+        enrich_null_fields: bool = False,
+    ) -> Dict[str, Any]:
+        """Reconcile imported host telemetry threads against registered CAR tasks/calls.
+
+        Explicit ``links`` entries accept ``{thread_id, task_id, call_id?}``. Tasks whose
+        ``metadata.host_thread_id`` matches a telemetry thread are linked automatically.
+        When ``enrich_null_fields=True``, only ``NULL`` fields on the linked ``calls`` row
+        are filled from deduplicated host telemetry (``input_tokens``, ``output_tokens``,
+        ``cached_tokens``, and ``latency_ms`` from ``turn_time_ms`` with
+        ``duration_source=host``). Non-null values are never overwritten and ``cost_usd``
+        is never fabricated.
+        """
+        from .telemetry import summarize_telemetry_rows
+
+        if not self.host_telemetry_table_exists():
+            return {
+                "table_exists": False,
+                "links_applied": 0,
+                "calls_enriched": 0,
+                "summary": summarize_telemetry_rows([]),
+            }
+
+        link_items: List[Dict[str, Optional[str]]] = list(links or ())
+        auto_map = self._task_host_thread_map()
+        for tid, task_id in auto_map.items():
+            if not any(it.get("thread_id") == tid for it in link_items):
+                link_items.append({"thread_id": tid, "task_id": task_id, "call_id": None})
+
+        links_applied = 0
+        calls_enriched = 0
+        with self.transaction():
+            for item in link_items:
+                tid = str(item.get("thread_id") or "").strip()
+                task_id = str(item.get("task_id") or "").strip()
+                call_id = str(item.get("call_id") or "").strip() or None
+                if not tid or not task_id:
+                    raise ValueError("Each telemetry link requires non-empty thread_id and task_id")
+                trow = self._conn.execute(
+                    "SELECT task_id FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
+                if trow is None:
+                    raise ValueError(f"Unknown task_id for telemetry link: {task_id}")
+                if call_id is not None:
+                    crow = self._conn.execute(
+                        "SELECT call_id, task_id FROM calls WHERE call_id = ?", (call_id,)
+                    ).fetchone()
+                    if crow is None or str(crow["task_id"]) != task_id:
+                        raise ValueError(f"Unknown or mismatched call_id '{call_id}' for task '{task_id}'")
+                cur = self._conn.execute(
+                    "UPDATE host_telemetry_events "
+                    "SET linked_task_id = ?, linked_call_id = COALESCE(?, linked_call_id) "
+                    "WHERE thread_id = ?",
+                    (task_id, call_id, tid),
+                )
+                links_applied += cur.rowcount
+
+            rows = self._conn.execute("SELECT * FROM host_telemetry_events").fetchall()
+            summary = summarize_telemetry_rows(rows, linked_thread_ids=set(auto_map.keys()))
+
+            if enrich_null_fields:
+                thread_idx = {t["thread_id"]: t for t in summary["threads"]}
+                for item in link_items:
+                    tid = str(item.get("thread_id") or "").strip()
+                    call_id = str(item.get("call_id") or "").strip() or None
+                    if not call_id:
+                        continue
+                    tsum = thread_idx.get(tid)
+                    if not tsum:
+                        continue
+                    crow = self._conn.execute(
+                        "SELECT input_tokens, output_tokens, cached_tokens, latency_ms, notes "
+                        "FROM calls WHERE call_id = ?",
+                        (call_id,),
+                    ).fetchone()
+                    if crow is None:
+                        continue
+                    updates: List[str] = []
+                    params: List[Any] = []
+                    if crow["input_tokens"] is None and tsum.get("input_tokens") is not None:
+                        updates.append("input_tokens = ?")
+                        params.append(int(tsum["input_tokens"]))
+                    if crow["output_tokens"] is None and tsum.get("output_tokens") is not None:
+                        updates.append("output_tokens = ?")
+                        params.append(int(tsum["output_tokens"]))
+                    if crow["cached_tokens"] is None and tsum.get("cache_read_tokens") is not None:
+                        updates.append("cached_tokens = ?")
+                        params.append(int(tsum["cache_read_tokens"]))
+                    if crow["latency_ms"] is None and tsum.get("turn_time_ms_total") is not None:
+                        updates.append("latency_ms = ?")
+                        params.append(int(tsum["turn_time_ms_total"]))
+                        notes_val = str(crow["notes"] or "")
+                        if "duration_source=" not in notes_val:
+                            notes_val = (notes_val + " | " if notes_val else "") + "duration_source=host;telemetry=zed_turn_time_ms"
+                            updates.append("notes = ?")
+                            params.append(notes_val)
+                    if updates:
+                        params.append(call_id)
+                        self._conn.execute(
+                            f"UPDATE calls SET {', '.join(updates)} WHERE call_id = ?",
+                            tuple(params),
+                        )
+                        calls_enriched += 1
+
+        return {
+            "table_exists": True,
+            "links_applied": links_applied,
+            "calls_enriched": calls_enriched,
+            "summary": summary,
         }
 
     def _autonomy_decisions_table_exists(self) -> bool:

@@ -858,9 +858,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Atomically record a structured work item, its call attempts, outcome, and gated attributions.",
     )
     p_sample_sub = p_sample.add_subparsers(dest="sample_cmd", required=True)
+    p_sample_begin = p_sample_sub.add_parser("begin", help="Register a pending sample checkpoint before work/dispatch finishes.")
+    p_sample_begin.add_argument("--input", required=True, help="JSON object with task, optional expected_attempts, known_attempt_ids, autonomy_decision_ids.")
+    p_sample_pending = p_sample_sub.add_parser("pending", help="List unclosed pending sample checkpoints (read-only).")
+    p_sample_pending.add_argument("--stale-seconds", type=int, default=3600, help="Mark checkpoints older than this as stale (default: 3600).")
     p_sample_rec = p_sample_sub.add_parser("record")
     p_sample_rec.add_argument("--expected-attempts", type=int, help="Validate final sample count including one orchestrator and require an outcome.")
+    p_sample_rec.add_argument("--require-autonomy-resolved", action="store_true", help="Fail closed if any linked autonomy decision is missing or unverified.")
     p_sample_rec.add_argument("--input", required=True, help="Sample JSON string, file path, or '-'.")
+
+    p_tel = sub.add_parser(
+        "telemetry",
+        help="Import, inspect, and reconcile local Zed host telemetry logs (privacy-safe metadata only).",
+    )
+    p_tel_sub = p_tel.add_subparsers(dest="telemetry_cmd", required=True)
+    p_tel_imp = p_tel_sub.add_parser("import", help="Import allow-listed metadata from Zed telemetry.log into the ledger.")
+    p_tel_imp.add_argument("--source", default="", help="Optional path to telemetry.log (defaults to local Zed log).")
+    p_tel_imp.add_argument("--dry-run", action="store_true", help="Parse and summarize without writing to the ledger.")
+    p_tel_sub.add_parser("status", help="Summarize imported host telemetry and thread linkage (read-only).")
+    p_tel_rec = p_tel_sub.add_parser("reconcile", help="Link host telemetry threads to CAR tasks/calls and optionally fill NULL telemetry fields.")
+    p_tel_rec.add_argument("--link", action="append", default=[], help="Explicit link in format thread_id:task_id or thread_id:task_id:call_id (repeatable).")
+    p_tel_rec.add_argument("--enrich", action="store_true", help="Fill NULL token/cached/turn_time_ms fields on explicitly linked calls (never overwrites or fabricates cost).")
 
     p_sampling = sub.add_parser(
         "sampling",
@@ -1341,6 +1359,49 @@ def main(argv: Optional[List[str]] = None) -> int:
             with Ledger(paths["db"], read_only=True) as ledger:
                 return _emit(ledger.summarize_sampling_health(available_models=avail or None))
 
+        if args.command == "sample" and args.sample_cmd == "pending":
+            if args.stale_seconds < 0:
+                return _emit({"error": "ValueError", "message": "--stale-seconds must be >= 0"}, 2)
+            if not paths["db"].exists():
+                return _emit({"pending_count": 0, "stale_count": 0, "pending": [], "ledger_exists": False})
+            with Ledger(paths["db"], read_only=True) as ledger:
+                items = ledger.list_pending_samples(stale_after_seconds=args.stale_seconds)
+                return _emit({
+                    "pending_count": len(items),
+                    "stale_count": sum(1 for it in items if it.get("stale")),
+                    "pending": items,
+                    "ledger_exists": True,
+                })
+
+        if args.command == "telemetry" and args.telemetry_cmd == "status":
+            if not paths["db"].exists():
+                from .telemetry import summarize_telemetry_rows
+                return _emit({"ledger_exists": False, "table_exists": False, "summary": summarize_telemetry_rows([])})
+            with Ledger(paths["db"], read_only=True) as ledger:
+                return _emit({
+                    "ledger_exists": True,
+                    "table_exists": ledger.host_telemetry_table_exists(),
+                    "summary": ledger.summarize_telemetry_status(),
+                })
+
+        if args.command == "telemetry" and args.telemetry_cmd == "import" and args.dry_run:
+            from .telemetry import default_zed_telemetry_path, parse_zed_telemetry_log, summarize_telemetry_rows
+            src_path = Path(args.source) if args.source else default_zed_telemetry_path()
+            try:
+                parsed = parse_zed_telemetry_log(src_path)
+            except FileNotFoundError as exc:
+                return _emit({"error": "FileNotFoundError", "message": str(exc)}, 2)
+            return _emit({
+                "dry_run": True,
+                "source_path": parsed["source_path"],
+                "session_anchor": parsed["session_anchor"],
+                "total_lines": parsed["total_lines"],
+                "events_parsed": parsed["events_parsed"],
+                "ignored_events": parsed["ignored_events"],
+                "malformed_lines": parsed["malformed_lines"],
+                "summary": summarize_telemetry_rows(parsed["events"]),
+            })
+
         if args.command == "models":
             avail_rank = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else []
             if not paths["db"].exists():
@@ -1419,8 +1480,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         # experience add, sample record, autonomy record, and manual policy updates must never bootstrap a ledger: require an initialized, healthy ledger first.
         if (
             (args.command == "experience" and args.experience_cmd == "add")
-            or (args.command == "sample" and args.sample_cmd == "record")
+            or (args.command == "sample" and args.sample_cmd in ("begin", "record"))
             or (args.command == "autonomy" and args.autonomy_cmd == "record")
+            or (args.command == "telemetry" and args.telemetry_cmd in ("import", "reconcile"))
             or (args.command == "policy" and args.policy_cmd in ("set-pricing", "set-tiers", "set-role-denylist", "set-autonomy-mode"))
         ) and authoritative_policy is None:
             if args.command == "experience":
@@ -1429,6 +1491,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 action_label = "recording samples"
             elif args.command == "autonomy":
                 action_label = "recording autonomy decisions"
+            elif args.command == "telemetry":
+                action_label = "importing or reconciling telemetry"
             elif args.policy_cmd == "set-tiers":
                 action_label = "updating model tiers"
             elif args.policy_cmd == "set-role-denylist":
@@ -2134,6 +2198,24 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.command == "export-audit":
                 return _emit({"events": ledger.list_audit_events(args.limit)})
 
+            if args.command == "sample" and args.sample_cmd == "begin":
+                payload = _load_json_arg(args.input)
+                if not isinstance(payload, dict) or not isinstance(payload.get("task"), dict):
+                    return _emit(
+                        {"error": "ValueError", "message": "sample begin input must be a JSON object with a 'task' dict"},
+                        2,
+                    )
+                try:
+                    result = ledger.begin_sample(
+                        task=payload["task"],
+                        expected_attempts=payload.get("expected_attempts"),
+                        known_attempt_ids=payload.get("known_attempt_ids"),
+                        autonomy_decision_ids=payload.get("autonomy_decision_ids"),
+                    )
+                except ValueError as exc:
+                    return _emit({"error": "ValueError", "message": str(exc)}, 2)
+                return _emit(result)
+
             if args.command == "sample" and args.sample_cmd == "record":
                 payload = _load_json_arg(args.input)
                 if not isinstance(payload, dict) or not isinstance(payload.get("task"), dict):
@@ -2144,6 +2226,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 try:
                     result = ledger.record_sample(
                         expected_attempts=args.expected_attempts,
+                        require_autonomy_resolved=bool(args.require_autonomy_resolved),
                         task=payload["task"],
                         attempts=payload.get("attempts"),
                         outcome=payload.get("outcome"),
@@ -2154,6 +2237,49 @@ def main(argv: Optional[List[str]] = None) -> int:
                 except ValueError as exc:
                     return _emit({"error": "ValueError", "message": str(exc)}, 2)
                 return _emit(result)
+
+            if args.command == "telemetry" and args.telemetry_cmd == "import":
+                from .telemetry import default_zed_telemetry_path, parse_zed_telemetry_log
+                src_path = Path(args.source) if args.source else default_zed_telemetry_path()
+                try:
+                    parsed = parse_zed_telemetry_log(src_path)
+                except FileNotFoundError as exc:
+                    return _emit({"error": "FileNotFoundError", "message": str(exc)}, 2)
+                imp = ledger.import_telemetry_events(parsed["events"])
+                return _emit({
+                    "dry_run": False,
+                    "source_path": parsed["source_path"],
+                    "session_anchor": parsed["session_anchor"],
+                    "total_lines": parsed["total_lines"],
+                    "events_parsed": parsed["events_parsed"],
+                    "ignored_events": parsed["ignored_events"],
+                    "malformed_lines": parsed["malformed_lines"],
+                    **imp,
+                    "summary": ledger.summarize_telemetry_status(),
+                })
+
+            if args.command == "telemetry" and args.telemetry_cmd == "reconcile":
+                links_list = []
+                for spec in args.link:
+                    parts = [x.strip() for x in spec.split(":")]
+                    if len(parts) not in (2, 3) or not parts[0] or not parts[1]:
+                        return _emit(
+                            {"error": "ValueError", "message": f"Invalid --link format {spec!r}; expected thread_id:task_id[:call_id]"},
+                            2,
+                        )
+                    links_list.append({
+                        "thread_id": parts[0],
+                        "task_id": parts[1],
+                        "call_id": parts[2] if len(parts) == 3 and parts[2] else None,
+                    })
+                try:
+                    res = ledger.reconcile_telemetry(
+                        links=links_list,
+                        enrich_null_fields=bool(args.enrich),
+                    )
+                except ValueError as exc:
+                    return _emit({"error": "ValueError", "message": str(exc)}, 2)
+                return _emit(res)
 
             if args.command == "experience":
                 if args.experience_cmd == "add":

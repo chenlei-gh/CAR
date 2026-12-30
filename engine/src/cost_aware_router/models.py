@@ -90,6 +90,22 @@ COMPLIANCE_LAYERS = ("structural", "citation", "semantic")
 POLICY_STATUSES = ("draft", "validated", "shadow", "active", "superseded", "rolled_back", "rejected")
 INVENTORY_STATUSES = ("available", "configured_unverified", "unavailable", "unknown")
 
+SAMPLE_KINDS = ("real", "test", "benchmark", "rehearsal", "unknown")
+SYNTHETIC_SAMPLE_KINDS = ("test", "benchmark", "rehearsal")
+SAMPLE_PROVENANCES = (
+    "car_sample_record",
+    "zed_telemetry",
+    "legacy_experience",
+    "manual_import",
+    "unknown",
+)
+CREDIBILITY_TIERS = (
+    "verified_host_telemetry",
+    "verified_task_record",
+    "unverified_task_record",
+    "synthetic_excluded",
+)
+
 
 def utc_now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format with microsecond precision."""
