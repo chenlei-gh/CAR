@@ -1256,6 +1256,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 unblocked_subtasks_authorized=unblocked_auth,
                 task_class=task_class_opt,
                 frozen_guardrails=guardrails,
+                target_environment=payload.get("target_environment"),
+                production_impact=payload.get("production_impact", False),
+                production_action_types=payload.get("production_action_types"),
+                action_kinds=payload.get("action_kinds"),
+                required_scope=payload.get("required_scope"),
+                authorized_scope=payload.get("authorized_scope"),
             )
             out: Dict[str, Any] = decision.to_dict()
             out["policy_version"] = str(policy.get("version", "v1"))

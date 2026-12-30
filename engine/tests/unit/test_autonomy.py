@@ -660,5 +660,142 @@ class AutonomyDecisionTest(unittest.TestCase):
         self.assertEqual(flagged["rework_rate"], 1.0)
 
 
+    def test_production_scope_gate_blocks_broad_or_self_attested_approval(self) -> None:
+        # Production marker must trigger auth gate even if mislabeled reversible_write / read_only.
+        for side in ("read_only", "reversible_write"):
+            d = classify_autonomy_decision(
+                side_effect_level=side,
+                risk_level="low",
+                target_environment="production",
+                has_authorization=False,
+            )
+            self.assertEqual(d.level, "A4")
+            self.assertEqual(d.authorization_status, "missing")
+            self.assertTrue(d.requires_user_confirmation)
+            self.assertEqual(d.recommended_roles, [])
+
+        # Production action kinds trigger gate and derive required_scope if omitted.
+        d_kind = classify_autonomy_decision(
+            side_effect_level="reversible_write",
+            action_kinds=["git_push", "db_migration"],
+            has_authorization=True,
+            authorization_scope_verified=True,
+            authorized_scope=["git_push"],
+        )
+        self.assertEqual(d_kind.level, "A4")
+        self.assertEqual(d_kind.authorization_status, "scope_unverified")
+        self.assertIn("db_migration", d_kind.reason)
+
+        # Broad instruction ("更新部署") with self-attested scope_verified=True cannot extend to db_migration.
+        d_broad = classify_autonomy_decision(
+            side_effect_level="reversible_write",
+            target_environment="prod",
+            production_impact=True,
+            required_scope=["git_push", "db_migration", "service_restart"],
+            authorized_scope=["git_push"],
+            has_authorization=True,
+            authorization_scope_verified=True,
+            autonomy_mode="autonomous",
+        )
+        self.assertEqual(d_broad.level, "A4")
+        self.assertEqual(d_broad.authorization_status, "scope_unverified")
+        self.assertIn("db_migration", d_broad.reason)
+
+        # Exact item-level scope coverage allows passing the P0 auth gate.
+        d_exact = classify_autonomy_decision(
+            side_effect_level="external_write",
+            risk_level="low",
+            reversible=True,
+            target_environment="production",
+            required_scope=["git_push", "db_migration", "service_restart"],
+            authorized_scope=["git_push", "db_migration", "service_restart", "skill_sync"],
+            has_authorization=True,
+            authorization_scope_verified=True,
+            autonomy_mode="autonomous",
+        )
+        self.assertNotEqual(d_exact.level, "A4")
+        self.assertEqual(d_exact.authorization_status, "verified")
+
+        # Missing authorized_scope is fail-closed when required_scope is non-empty.
+        d_no_auth_scope = classify_autonomy_decision(
+            target_environment="production",
+            required_scope=["db_migration"],
+            has_authorization=True,
+            authorization_scope_verified=True,
+        )
+        self.assertEqual(d_no_auth_scope.level, "A4")
+        self.assertEqual(d_no_auth_scope.authorization_status, "scope_unverified")
+
+        # String "false" must not enable production_impact or bypass strict booleans.
+        d_false_str = classify_autonomy_decision(
+            side_effect_level="read_only",
+            risk_level="low",
+            production_impact="false",
+            has_authorization="false",
+            autonomy_mode="autonomous",
+        )
+        self.assertNotEqual(d_false_str.level, "A4")
+
+        # Non-production required_scope mismatch still fails closed when authorization gate applies.
+        d_nonprod_scope = classify_autonomy_decision(
+            side_effect_level="external_write",
+            has_authorization=True,
+            authorization_scope_verified=True,
+            required_scope=["repo_a_push"],
+            authorized_scope=["repo_b_push"],
+        )
+        self.assertEqual(d_nonprod_scope.level, "A4")
+        self.assertEqual(d_nonprod_scope.authorization_status, "scope_unverified")
+
+    def test_production_scope_gate_propagates_through_task_metadata_and_cli(self) -> None:
+        task = TaskSpec(
+            task_id="prod-scope-gate",
+            task_class="standard_bugfix",
+            risk_level="low",
+            reversible=True,
+            side_effect_level="reversible_write",
+            metadata={
+                "target_environment": "production",
+                "action_kinds": ["db_migration", "service_restart"],
+                "has_authorization": True,
+                "authorization_scope_verified": True,
+                "authorized_scope": ["git_push"],
+            },
+        )
+        self.assertEqual(decide_autonomy_for_task(task).level, "A4")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            task_payload = json.dumps({
+                "task_id": "prod-scope-cli",
+                "task_class": "standard_bugfix",
+                "risk_level": "low",
+                "reversible": True,
+                "side_effect_level": "reversible_write",
+                "metadata": task.metadata,
+            })
+            for argv in (
+                ["--data-dir", tmp, "route", "--input", task_payload],
+                ["--data-dir", tmp, "plan-deliberation", "--input", task_payload],
+                ["--data-dir", tmp, "workflow", "start", "--input", task_payload],
+            ):
+                code, out = _run_cli(*argv)
+                self.assertEqual(code, 2, msg=f"argv={argv[:3]} out={out}")
+
+            code, out = _run_cli(
+                "--data-dir", tmp, "autonomy", "decide",
+                "--input", json.dumps({
+                    "side_effect_level": "reversible_write",
+                    "target_environment": "production",
+                    "required_scope": ["git_push", "db_migration"],
+                    "authorized_scope": ["git_push"],
+                    "has_authorization": True,
+                    "authorization_scope_verified": True,
+                }),
+            )
+            self.assertEqual(code, 2)
+            self.assertFalse(out["execution_allowed"])
+            self.assertEqual(out["authorization_status"], "scope_unverified")
+
+
 if __name__ == "__main__":
     unittest.main()

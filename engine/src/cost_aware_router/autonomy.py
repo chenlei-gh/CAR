@@ -18,6 +18,13 @@ from typing import Any, Dict, Iterable, List, Optional
 from .deliberation import decide_deliberation_level
 from .models import AUTONOMY_LEVELS, AUTONOMY_MODES, DECISION_TYPES, RISK_LEVELS, SIDE_EFFECT_LEVELS, TaskSpec
 
+PRODUCTION_ENVIRONMENTS = frozenset({"production", "prod", "live"})
+PRODUCTION_ACTION_KINDS = frozenset({
+    "db_migration", "database_migration", "service_restart", "production_restart",
+    "real_account_write", "real_account_service_restart", "production_deploy",
+    "prod_deploy", "production_data_write", "production_config_write",
+})
+
 EVIDENCE_PRIORITY_NOTE = "P0(user/safety/auth) > P1(runtime/test) > P2(code/config) > P3(official docs) > P4(derivation) > P5(judgment) > P6(opinion)"
 NEUTRAL_FRAMING_PROMPT = (
     "Independent check (do not assume the parent preference is correct): "
@@ -82,6 +89,32 @@ def _parse_optional_strict_bool(value: Any, field_name: str) -> Optional[bool]:
     return _parse_strict_bool(value, field_name)
 
 
+def _normalize_string_list(value: Any, field_name: str, *, lowercase: bool = False) -> List[str]:
+    """Normalize a comma-separated string or string sequence into a deduplicated list."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        items = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError(f"{field_name} items must be strings, got {type(item).__name__}")
+            stripped = item.strip()
+            if stripped:
+                items.append(stripped)
+    else:
+        raise ValueError(f"{field_name} must be a list of strings, got {type(value).__name__}")
+    result: List[str] = []
+    seen = set()
+    for item in items:
+        normalized = item.lower() if lowercase else item
+        if normalized not in seen:
+            seen.add(normalized)
+            result.append(normalized)
+    return result
+
+
 def _evaluate_parallel_work(
     independent_subtasks: int,
     subtasks_disjoint: Optional[bool],
@@ -121,6 +154,12 @@ def classify_autonomy_decision(
     deliberation_level: Optional[str] = None,
     deliberation_roles: Optional[List[str]] = None,
     frozen_guardrails: Optional[Dict[str, Any]] = None,
+    target_environment: Optional[str] = None,
+    production_impact: bool = False,
+    production_action_types: Optional[List[str]] = None,
+    action_kinds: Optional[List[str]] = None,
+    required_scope: Optional[List[str]] = None,
+    authorized_scope: Optional[List[str]] = None,
 ) -> AutonomyDecision:
     """Classify a decision point into A0-A4 aligned with D0-D3."""
     dtype = _validate_enum(decision_type, DECISION_TYPES, "decision_type")
@@ -145,13 +184,32 @@ def classify_autonomy_decision(
         independent_subtasks, disjoint_opt, unblocked_auth_opt
     )
 
-    # Hard P0 gate 1: authorization / external_write / destructive actions.
+    is_prod_env = (
+        isinstance(target_environment, str)
+        and target_environment.strip().lower() in PRODUCTION_ENVIRONMENTS
+    )
+    prod_impact = _parse_strict_bool(production_impact, "production_impact")
+    declared_kinds = set(_normalize_string_list(production_action_types, "production_action_types", lowercase=True))
+    declared_kinds.update(_normalize_string_list(action_kinds, "action_kinds", lowercase=True))
+    matched_prod_kinds = sorted(declared_kinds & PRODUCTION_ACTION_KINDS)
+    is_production_operation = is_prod_env or prod_impact or bool(matched_prod_kinds)
+    req_scope = _normalize_string_list(required_scope, "required_scope")
+    if is_production_operation and not req_scope and matched_prod_kinds:
+        req_scope = list(matched_prod_kinds)
+    auth_scope_supplied = authorized_scope is not None
+    auth_scope = _normalize_string_list(authorized_scope, "authorized_scope")
+    scope_missing = bool(req_scope) and (
+        not auth_scope_supplied or not set(req_scope).issubset(set(auth_scope))
+    )
+
+    # Hard P0 gate 1: authorization / external_write / destructive / production actions.
     # Never ask models to grant permissions; allow proceeding only when explicit
     # human authorization AND exact scope verification are both true.
     needs_auth_gate = (
         side in ("external_write", "destructive")
         or dtype in ("authorization", "destructive_action")
         or req_auth
+        or is_production_operation
     )
     auth_status = "not_required"
     if needs_auth_gate:
@@ -173,8 +231,20 @@ def classify_autonomy_decision(
                 parallel_work_status=parallel_status,
                 authorization_status=auth_status,
             )
-        if not scope_verified:
+        if not scope_verified or scope_missing:
             auth_status = "scope_unverified"
+            reason = (
+                "Authorization is claimed but scope match for this specific action is unverified; "
+                "pause for explicit human confirmation before executing."
+            )
+            if scope_missing:
+                missing_items = sorted(set(req_scope) - set(auth_scope))
+                reason = (
+                    "Authorization scope does not explicitly cover required action(s): "
+                    + ", ".join(missing_items)
+                    + "; broad approval or model self-attestation cannot extend to unlisted "
+                    "production/data-migration/destructive actions without item-level human confirmation."
+                )
             return AutonomyDecision(
                 level="A4",
                 deliberation_level="D0",
@@ -184,10 +254,7 @@ def classify_autonomy_decision(
                 continue_non_blocked_work=continue_parallel,
                 should_skip_model_escalation=True,
                 recommended_roles=[],
-                reason=(
-                    "Authorization is claimed but scope match for this specific action is unverified; "
-                    "pause for explicit human confirmation before executing."
-                ),
+                reason=reason,
                 parallel_work_status=parallel_status,
                 authorization_status=auth_status,
             )
@@ -302,6 +369,12 @@ def decide_autonomy_for_task(
         unblocked_subtasks_authorized=meta.get("unblocked_subtasks_authorized"),
         frozen_guardrails=frozen_guardrails, deliberation_level=deliberation_level,
         deliberation_roles=deliberation_roles,
+        target_environment=meta.get("target_environment"),
+        production_impact=meta.get("production_impact", False),
+        production_action_types=meta.get("production_action_types"),
+        action_kinds=meta.get("action_kinds"),
+        required_scope=meta.get("required_scope"),
+        authorized_scope=meta.get("authorized_scope"),
     )
 
 
