@@ -24,6 +24,47 @@ def _run_cli(*args: str) -> tuple[int, dict]:
     return code, json.loads(buf.getvalue())
 
 
+class TestCollection(unittest.TestCase):
+    def test_final_sample_and_health(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = ("--data-dir", tmp)
+            def health():
+                return _run_cli(*base, "sampling", "health")[1]["collection"]
+
+            self.assertEqual(health()["warnings"], ["no_records"])
+            self.assertFalse((Path(tmp) / "ledger.sqlite3").exists())
+            self.assertEqual(_run_cli(*base, "init")[0], 0)
+            main = dict(call_id="m", role="orchestrator", model_id="p/a", status="completed", input_tokens=0)
+            retry = dict(call_id="r", role="executor", model_id="p/b", status="failed", cost_usd=1, cost_is_estimated=True)
+            def record(rows, n=2, outcome=True):
+                data = dict(task=dict(task_id="t", task_class="standard_bugfix"), attempts=rows)
+                if outcome:
+                    data["outcome"] = dict(status="pass", verification_type="deterministic")
+                return _run_cli(*base, "sample", "record", "--expected-attempts", str(n), "--input", json.dumps(data))
+
+            self.assertEqual(record([retry], 1)[0], 2)
+            self.assertEqual(record([main])[0], 2)
+            self.assertEqual(record([main, dict(retry, call_id="m")])[0], 2)
+            self.assertEqual(record([main, retry], outcome=False)[0], 2)
+            self.assertEqual(health()["by_role"], {})
+            self.assertEqual(record([main, retry])[1]["calls_inserted"], 2)
+            self.assertEqual(record([main, retry])[1]["calls_skipped_duplicate"], 2)
+            h = health()
+            self.assertEqual((h["last_24h"], h["last_7d"], h["tasks_without_orchestrator"]), (2, 2, 0))
+            self.assertEqual(h["by_status"], {"completed": 1, "failed": 1})
+            self.assertEqual(h["coverage"]["input_tokens"], 0.5)
+            self.assertEqual(h["coverage"]["non_estimated_cost_usd"], 0)
+            self.assertEqual(h["estimated_cost_count"], 1)
+
+    def test_stale_and_invalid_times(self):
+        rows = [dict(task_id="a", role="executor", status="completed", idempotency_key="x", created_at=t,
+                     input_tokens=None, output_tokens=None, latency_ms=None, cost_usd=None)
+                for t in ("2000-01-01T00:00:00Z", "invalid", "2999-01-01T00:00:00Z")]
+        h = Ledger.collection_health(rows, 1)
+        self.assertEqual(h["warnings"], ["no_recent_records_24h"])
+        self.assertEqual((h["last_7d"], h["invalid_or_future_timestamps"], h["tasks_without_orchestrator"]), (0, 2, 1))
+
+
 class TestPricingAndPathGuards(unittest.TestCase):
     def test_validate_pricing_rejects_null_required_rates(self) -> None:
         bad = {

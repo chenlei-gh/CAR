@@ -202,7 +202,9 @@ cost-aware-router/
 - 命中高影响/不可逆/实质不确定性/互斥方案且工具无法廉价验证时，自发加载 `multi-model-deliberation`（无需等待用户点名讨论）。
 - 准备停下来询问用户前，先过自主决策门控 `A0–A4`（`car autonomy decide --input <json>`）：`has_authorization` 默认 `false`（fail-closed）。工具可验且无业务规则/意图缺口时直接验证（`A0`），低风险/沿用惯例自主决定（`A1`），技术不确定性交高级模型复核/审议（`A2/A3`，收敛后在已核验授权内自动继续）；仅缺失授权、未核验精确范围的 `external_write`/`destructive`、未成文业务规则或关键意图缺失时走 `A4` 问用户，门控返回 `A4`（退出码 `2`）或 `execution_allowed: false` 时不得派发执行。未阻塞子任务须确认写集不重叠（`subtasks_disjoint: true`）且已获授权（`unblocked_subtasks_authorized: true`）才可继续。**生产操作精确 scope 门控（fail-closed）**：`target_environment` 为 `production`/`prod`/`live`、`production_impact: true` 或 `action_kinds` 含 `db_migration`、`service_restart`、`real_account_write`、`production_deploy` 等生产操作时，即便被标为 `reversible_write`/`read_only` 也强制走授权门控；当 `required_scope` 非空（未传时按命中的生产 `action_kinds` 推导）时，必须同时提供 `authorized_scope` 且逐项覆盖全部 `required_scope`，否则返回 `A4`（`authorization_status: scope_unverified`、退出码 `2`）。宽泛指令（如“更新部署”）或模型自报 `authorization_scope_verified: true` 不能外推到未点名的生产库迁移、生产重启或真实账号写入。
 - `car route` 与 `autonomy decide` 使用同一门控：模型席位不足导致审议不完整时同样阻断（返回 `2`），应补充可用模型重新路由，不得把部分席位或 `proposed_models` 当作完整审议派发。
-- 若本轮发生过 `spawn_agent`、重试、升级或 `D1–D3` 审议，收尾前执行 `car sample record`；真实触发的非平凡 `A0–A4` 门控在结果明确后用同一 `decision_id` 执行 `car autonomy record`（只记实际调用模型与实际结果；CLI 不可用、未授权或账本未初始化时显式写明 `记录已跳过：<原因>`）。
+- 非 Fast Path 的 CAR 任务（含单代理）由主代理按实际派发历史核对，收尾前执行 `car sample record --expected-attempts N --input sample.json`。N 包含一条主代理任务摘要和每次实际子代理尝试（含失败、空返回、重试、升级、审议），不含工具调用或未执行计划。使用稳定且唯一的 `call_id`，提供 `outcome`，失败须报告；旧版不带参数仍可增量写入。只读、禁记及已完整记账的任务不重复写入。
+- `car sampling health` 的 `collection` 按登记时间统计最近 24 小时和 7 天、角色、状态、字段完整率和缺失主代理的任务数。24 小时无新记录仅提示检查，可能是空闲。键前缀只提示写入路径，非估算费用也未经供应商核验；这些记录不是宿主请求流水。
+- 真实触发的非平凡 `A0–A4` 门控在结果明确后用同一 `decision_id` 执行 `car autonomy record`（只记实际调用模型与实际结果；CLI 不可用、未授权或账本未初始化时显式写明 `记录已跳过：<原因>`）。
 - 发生上下文压缩（Compaction）后，涉及任务约束与并行授权须重读磁盘权威文档，不信任摘要复述。
 ```
 

@@ -18,7 +18,8 @@ import secrets
 import sqlite3
 import sys
 import time
-from datetime import datetime, timezone
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
@@ -3157,6 +3158,7 @@ class Ledger:
         *,
         task: Dict[str, Any],
         attempts: Optional[Sequence[Dict[str, Any]]] = None,
+        expected_attempts: Optional[int] = None,
         outcome: Optional[Dict[str, Any]] = None,
         attributions: Optional[Sequence[Dict[str, Any]]] = None,
         policy_version: str = "v1",
@@ -3307,6 +3309,17 @@ class Ledger:
                     "notes": notes,
                 }
             )
+
+        if expected_attempts is not None:
+            if type(expected_attempts) is not int or expected_attempts < 1 or len(prepared_attempts) != expected_attempts:
+                raise ValueError("expected_attempts must match a positive attempt count")
+            for field in ("call_id", "idempotency_key"):
+                if len({a[field] for a in prepared_attempts}) != expected_attempts:
+                    raise ValueError(f"duplicate {field} in final sample")
+            if sum(a["role"] == "orchestrator" for a in prepared_attempts) != 1:
+                raise ValueError("final sample requires exactly one orchestrator")
+            if not isinstance(outcome, dict) or any(a["status"] == "skipped" for a in prepared_attempts):
+                raise ValueError("final sample requires an outcome and non-skipped attempts")
 
         # Validate outcome
         outcome_status: Optional[str] = None
@@ -3608,6 +3621,40 @@ class Ledger:
             "attributions_skipped_reasons": attribution_skipped_reasons,
         }
 
+    @staticmethod
+    def collection_health(rows: Sequence[sqlite3.Row], task_count: int) -> Dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        latest = None
+        day = week = invalid = 0
+        for row in rows:
+            try:
+                stamp = _parse_iso_utc_strict(row["created_at"], "created_at")
+            except ValueError:
+                invalid += 1
+                continue
+            if stamp > now:
+                invalid += 1
+                continue
+            latest = max(stamp, latest) if latest else stamp
+            day += now - stamp <= timedelta(days=1)
+            week += now - stamp <= timedelta(days=7)
+        main_tasks = {r["task_id"] for r in rows if r["role"] == "orchestrator" and r["status"] != "skipped"}
+        counts = {k: sum(r[k] is not None for r in rows) for k in ("input_tokens", "output_tokens", "latency_ms")}
+        counts["non_estimated_cost_usd"] = sum(r["cost_usd"] is not None and not r["cost_is_estimated"] for r in rows)
+        return {
+            "last_registered_at": latest.isoformat() if latest else None,
+            "last_24h": day, "last_7d": week, "invalid_or_future_timestamps": invalid,
+            "warnings": [] if day else ["no_records" if not rows else "no_recent_records_24h"],
+            "by_role": dict(Counter(r["role"] for r in rows)),
+            "by_status": dict(Counter(r["status"] for r in rows)),
+            "tasks_without_orchestrator": task_count - len(main_tasks),
+            "sample_key_count": sum(str(r["idempotency_key"]).startswith("sample:") for r in rows),
+            "host_calls_verified": None,
+            "estimated_cost_count": sum(r["cost_usd"] is not None and bool(r["cost_is_estimated"]) for r in rows),
+            "field_counts": counts,
+            "coverage": {k: n / len(rows) if rows else None for k, n in counts.items()},
+        }
+
     def summarize_sampling_health(
         self,
         available_models: Optional[Sequence[str]] = None,
@@ -3627,7 +3674,8 @@ class Ledger:
             task_status_counts[st] = task_status_counts.get(st, 0) + 1
 
         call_rows = self._conn.execute(
-            "SELECT task_id, model_id, status, latency_ms, error_kind FROM calls"
+            "SELECT task_id, model_id, status, latency_ms, error_kind, role, created_at, "
+            "idempotency_key, input_tokens, output_tokens, cost_usd, cost_is_estimated FROM calls"
         ).fetchall()
         calls_total = len(call_rows)
         timed_calls = 0
@@ -3846,6 +3894,7 @@ class Ledger:
 
         return {
             "scope": "registered_records_only",
+            "collection": self.collection_health(call_rows, tasks_total),
             "available_models_count": len(avail_clean) if avail_clean else None,
             "observed_models_count": len(observed_models),
             "covered_models_count": len(covered_canonical) if avail_clean else None,

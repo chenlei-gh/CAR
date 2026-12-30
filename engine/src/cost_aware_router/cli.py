@@ -859,6 +859,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sample_sub = p_sample.add_subparsers(dest="sample_cmd", required=True)
     p_sample_rec = p_sample_sub.add_parser("record")
+    p_sample_rec.add_argument("--expected-attempts", type=int, help="Validate final sample count including one orchestrator and require an outcome.")
     p_sample_rec.add_argument("--input", required=True, help="Sample JSON string, file path, or '-'.")
 
     p_sampling = sub.add_parser(
@@ -1323,6 +1324,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not paths["db"].exists():
                 return _emit({
                     "scope": "registered_records_only",
+                    "collection": Ledger.collection_health([], 0),
                     "available_models_count": len(avail) if avail else None,
                     "observed_models_count": 0,
                     "covered_models_count": 0 if avail else None,
@@ -2141,6 +2143,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                 try:
                     result = ledger.record_sample(
+                        expected_attempts=args.expected_attempts,
                         task=payload["task"],
                         attempts=payload.get("attempts"),
                         outcome=payload.get("outcome"),
