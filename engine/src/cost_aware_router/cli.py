@@ -50,6 +50,7 @@ from .evolution import (
     propose_policy_candidate,
     rollback_policy,
     update_policy_model_tiers,
+    update_policy_role_denylist,
     update_policy_pricing,
 )
 from .experiments import (
@@ -110,6 +111,20 @@ def _emit(payload: Any, exit_code: int = 0) -> int:
     return exit_code
 
 
+def _tier_map_from_tunable(tunable: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    raw = (tunable or {}).get("model_tiers") if isinstance(tunable, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for tier in ("flagship", "balanced", "fast"):
+        entries = raw.get(tier)
+        if isinstance(entries, list):
+            for item in entries:
+                if isinstance(item, str) and item.strip():
+                    out[item.strip()] = tier
+    return out
+
+
 def _build_model_rankings(
     *,
     profiles: Dict[str, Any],
@@ -118,6 +133,8 @@ def _build_model_rankings(
     available_models: List[str],
     ref_input_tokens: int,
     ref_output_tokens: int,
+    model_tiers: Optional[Dict[str, Any]] = None,
+    role_denylist: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build full multi-dimensional model rankings without hiding cold-start models.
 
@@ -146,6 +163,8 @@ def _build_model_rankings(
     )
     ref_in = max(0, int(ref_input_tokens))
     ref_out = max(0, int(ref_output_tokens))
+    tier_map = _tier_map_from_tunable({"model_tiers": model_tiers or {}})
+    norm_denylist = role_denylist if isinstance(role_denylist, dict) else {}
 
     rows: List[Dict[str, Any]] = []
     for mid in all_ids:
@@ -262,6 +281,8 @@ def _build_model_rankings(
                 "expected_cost_per_success_usd": cost_per_success,
                 "cost_source": cost_source if cost_per_success is not None else "unavailable",
             },
+            "tier": tier_map.get(mid, "unassigned"),
+            "denied_roles": list(norm_denylist.get(mid, [])),
             "by_task_class": prof.get("by_task_class") or {},
         })
 
@@ -311,6 +332,7 @@ def _build_model_rankings(
             "cost_effectiveness": _sorted_view(lambda r: r["cost_effectiveness"]["expected_cost_per_success_usd"]),
         },
         "pareto_price_quality": sorted(pareto_pq),
+        "role_denylist": norm_denylist,
         "models": rows,
         "alias_matches": health.get("alias_matches", []),
         "note": (
@@ -608,6 +630,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="JSON file path or inline JSON object mapping flagship/balanced/fast to model ID lists.",
     )
     p_pst.add_argument("--description", default="", help="Optional description for this model_tiers update.")
+    p_prd = p_pol_sub.add_parser(
+        "set-role-denylist",
+        help="Explicit operator-initiated tunable.role_denylist update (forbid specific models from specific roles without altering other rules).",
+    )
+    p_prd.add_argument("--version", required=True, help="New policy version identifier (must not already exist).")
+    p_prd.add_argument(
+        "--denylist",
+        required=True,
+        help="JSON file path or inline JSON object mapping model_id to list of forbidden role names.",
+    )
+    p_prd.add_argument("--description", default="", help="Optional description for this role_denylist update.")
     p_pg = p_pol_sub.add_parser("gate")
     p_pg.add_argument("--candidate-version", required=True)
     p_pg.add_argument("--baseline-heldout", default=None)
@@ -1145,6 +1178,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         available_models=avail_rank,
                         ref_input_tokens=args.input_tokens,
                         ref_output_tokens=args.output_tokens,
+                        model_tiers=(policy.get("tunable") or {}).get("model_tiers"),
+                        role_denylist=(policy.get("tunable") or {}).get("role_denylist"),
                     ))
                 return _emit({"models": {}})
             with Ledger(paths["db"], read_only=True) as ledger:
@@ -1178,6 +1213,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         available_models=avail_rank,
                         ref_input_tokens=args.input_tokens,
                         ref_output_tokens=args.output_tokens,
+                        model_tiers=cfg.get("model_tiers"),
+                        role_denylist=cfg.get("role_denylist"),
                     ))
             if args.performance:
                 return _emit({"models": profiles})
@@ -1191,22 +1228,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "delivery_issue_rate": None,
                 "delivery_issue_rate_all": None,
             }
-            return _emit({"models": {mid: {
-                "calibration": p["calibration_status"],
-                "call_health": p["latency"]["health"],
-                "task_health": p["latency"]["task"]["health"],
-                "effective_task_ms": p["latency"]["task"]["effective_ms"],
-                **({
-                    "by_task_role": {k: v["health"] for k, v in p["latency_by_task_role"].items()},
-                    "delivery": delivery_by_model.get(mid, dict(default_delivery)),
-                } if args.health else {}),
-            } for mid, p in profiles.items()}})
+            return _emit({
+                **({"role_denylist": cfg.get("role_denylist") or {}} if args.health else {}),
+                "models": {mid: {
+                    "calibration": p["calibration_status"],
+                    "call_health": p["latency"]["health"],
+                    "task_health": p["latency"]["task"]["health"],
+                    "effective_task_ms": p["latency"]["task"]["effective_ms"],
+                    **({
+                        "by_task_role": {k: v["health"] for k, v in p["latency_by_task_role"].items()},
+                        "delivery": delivery_by_model.get(mid, dict(default_delivery)),
+                    } if args.health else {}),
+                } for mid, p in profiles.items()},
+            })
 
         # experience add, sample record, and manual policy updates must never bootstrap a ledger: require an initialized, healthy ledger first.
         if (
             (args.command == "experience" and args.experience_cmd == "add")
             or (args.command == "sample" and args.sample_cmd == "record")
-            or (args.command == "policy" and args.policy_cmd in ("set-pricing", "set-tiers"))
+            or (args.command == "policy" and args.policy_cmd in ("set-pricing", "set-tiers", "set-role-denylist"))
         ) and authoritative_policy is None:
             if args.command == "experience":
                 action_label = "recording experiences"
@@ -1214,6 +1254,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 action_label = "recording samples"
             elif args.policy_cmd == "set-tiers":
                 action_label = "updating model tiers"
+            elif args.policy_cmd == "set-role-denylist":
+                action_label = "updating role denylist"
             else:
                 action_label = "updating pricing"
             out = {
@@ -1703,6 +1745,24 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "version": updated["version"],
                             "parent_version": updated["parent_version"],
                             "tier_counts": {k: len(v) for k, v in tiers.items()},
+                        }
+                    )
+                if args.policy_cmd == "set-role-denylist":
+                    deny_payload = _load_json_arg(args.denylist)
+                    updated = update_policy_role_denylist(
+                        ledger,
+                        role_denylist=deny_payload,
+                        new_version=args.version,
+                        active_path=paths["active_policy"],
+                        snapshots_dir=paths["snapshots"],
+                        description=args.description,
+                    )
+                    return _emit(
+                        {
+                            "status": "active",
+                            "version": updated["version"],
+                            "parent_version": updated["parent_version"],
+                            "role_denylist": updated["tunable"]["role_denylist"],
                         }
                     )
 

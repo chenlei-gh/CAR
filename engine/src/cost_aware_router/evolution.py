@@ -32,6 +32,7 @@ from .policy import (
     restore_policy_file_bytes,
     save_policy_file,
     validate_model_tiers,
+    validate_role_denylist,
     validate_policy,
     validate_pricing,
 )
@@ -1113,6 +1114,75 @@ def update_policy_model_tiers(
                 "version": new_version,
                 "previous_version": prev_version,
                 "tier_counts": tier_counts,
+            },
+        )
+        snap_box[0] = snap
+    return updated
+
+
+def update_policy_role_denylist(
+    ledger: Ledger,
+    role_denylist: Dict[str, Any],
+    new_version: str,
+    active_path: Path,
+    snapshots_dir: Path,
+    *,
+    description: str = "",
+) -> Dict[str, Any]:
+    """Explicit operator-initiated ``tunable.role_denylist`` update.
+
+    Creates and activates a new policy version whose ONLY change relative to the
+    current authoritative active policy is ``tunable.role_denylist``.
+    """
+    new_version = _validate_policy_version_id(new_version, "new_version")
+
+    deny_errors = validate_role_denylist(role_denylist)
+    if deny_errors:
+        raise PolicyError("Invalid role_denylist configuration: " + "; ".join(deny_errors))
+
+    normalized: Dict[str, List[str]] = {}
+    for model_id, roles in sorted(role_denylist.items()):
+        cleaned = list(dict.fromkeys(roles))
+        if cleaned:
+            normalized[model_id.strip()] = cleaned
+    snapshot_path = _resolve_snapshot_path(snapshots_dir, new_version)
+
+    with _operator_policy_transaction(ledger, active_path, snapshot_path) as snap_box:
+        current, prev_version = _load_authoritative_for_operator_update(
+            ledger, new_version, "updating role denylist"
+        )
+        updated = copy.deepcopy(current)
+        updated["version"] = new_version
+        updated["parent_version"] = prev_version
+        updated["created_at"] = utc_now_iso()
+        updated["status"] = "active"
+        updated["description"] = (
+            description.strip()
+            if isinstance(description, str) and description.strip()
+            else f"Manual role_denylist update from {prev_version}"
+        )
+        updated_tunable = dict(updated.get("tunable") or {})
+        updated_tunable["role_denylist"] = normalized
+        updated["tunable"] = updated_tunable
+
+        snap = _commit_operator_policy_version(
+            ledger,
+            current=current,
+            prev_version=prev_version,
+            updated=updated,
+            new_version=new_version,
+            active_path=active_path,
+            snapshots_dir=snapshots_dir,
+            snapshot_path=snapshot_path,
+            audit_event_type="policy_role_denylist_updated",
+            audit_detail=(
+                f"Updated role_denylist via manual operator command: {prev_version} -> {new_version} "
+                f"(models={len(normalized)})"
+            ),
+            audit_payload={
+                "version": new_version,
+                "previous_version": prev_version,
+                "role_denylist": normalized,
             },
         )
         snap_box[0] = snap

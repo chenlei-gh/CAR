@@ -51,6 +51,7 @@ import random
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .capabilities import infer_model_family, lookup_calibrated_score
+from .policy import build_role_denylist
 from .statistics import percentile
 
 HEALTH_STATES = ("unknown", "healthy", "degraded", "open", "half_open")
@@ -847,14 +848,18 @@ def plan_assignment(
                 "risk_raw": risk_raw,
             }
 
-            reason = evaluate_candidate_qualification(
-                latency_health=latency["health"],
-                drift_detected=bool(quality["drift_detected"]),
-                uncalibrated=bool(quality["uncalibrated"]),
-                strict=strict,
-                strict_context=strict_context,
-                enforce_uncalibrated_on_strict=True,
-            )
+            role_denylist = build_role_denylist(tunable)
+            if role in role_denylist.get(model_id, ()):
+                reason = f"role_denied:{role}"
+            else:
+                reason = evaluate_candidate_qualification(
+                    latency_health=latency["health"],
+                    drift_detected=bool(quality["drift_detected"]),
+                    uncalibrated=bool(quality["uncalibrated"]),
+                    strict=strict,
+                    strict_context=strict_context,
+                    enforce_uncalibrated_on_strict=True,
+                )
             if reason is not None:
                 excluded_by_role[ri][model_id] = reason
                 records_by_role[ri][model_id]["excluded_reason"] = reason

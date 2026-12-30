@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .models import BUDGET_MODES, EXECUTION_MODES, SYSTEM_MODES, TASK_CLASSES, utc_now_iso
+from .models import AGENT_ROLES, BUDGET_MODES, EXECUTION_MODES, SYSTEM_MODES, TASK_CLASSES, utc_now_iso
 
 DEFAULT_POLICY_PATH = Path(__file__).resolve().parents[2] / "policies" / "default.json"
 
@@ -60,6 +60,7 @@ OPTIONAL_TUNABLE_KEYS = (
     "parallel_phase_planning_enabled",
     "max_parallel_workers_per_task",
     "model_tiers",
+    "role_denylist",
 )
 
 
@@ -299,7 +300,50 @@ def validate_policy(policy: Dict[str, Any]) -> List[str]:
     if "model_tiers" in tunable:
         errors.extend(validate_model_tiers(tunable["model_tiers"]))
 
+    if "role_denylist" in tunable:
+        errors.extend(validate_role_denylist(tunable["role_denylist"]))
+
     return errors
+
+
+def validate_role_denylist(role_denylist: Any) -> List[str]:
+    """Validate optional tunable.role_denylist mapping model_id -> forbidden role list."""
+    errors: List[str] = []
+    if not isinstance(role_denylist, dict):
+        return ["tunable.role_denylist must be an object mapping model IDs to lists of role names"]
+    valid_roles = set(AGENT_ROLES)
+    for model_id, roles in role_denylist.items():
+        if not isinstance(model_id, str) or not model_id.strip():
+            errors.append("tunable.role_denylist keys must be non-empty model ID strings")
+            continue
+        if not isinstance(roles, list):
+            errors.append(f"tunable.role_denylist[{model_id!r}] must be a list of role names")
+            continue
+        for idx, role in enumerate(roles):
+            if not isinstance(role, str) or role not in valid_roles:
+                errors.append(
+                    f"tunable.role_denylist[{model_id!r}][{idx}]={role!r} is invalid; "
+                    f"allowed: {', '.join(AGENT_ROLES)}"
+                )
+    return errors
+
+
+def build_role_denylist(tunable: Any) -> Dict[str, Tuple[str, ...]]:
+    """Normalize tunable.role_denylist into {model_id: (role, ...)} for fast lookup."""
+    if not isinstance(tunable, dict):
+        return {}
+    raw = tunable.get("role_denylist")
+    if not isinstance(raw, dict):
+        return {}
+    valid_roles = set(AGENT_ROLES)
+    out: Dict[str, Tuple[str, ...]] = {}
+    for model_id, roles in raw.items():
+        if not isinstance(model_id, str) or not model_id.strip() or not isinstance(roles, list):
+            continue
+        cleaned = tuple(dict.fromkeys(r for r in roles if isinstance(r, str) and r in valid_roles))
+        if cleaned:
+            out[model_id.strip()] = cleaned
+    return out
 
 
 MODEL_TIER_NAMES = ("flagship", "balanced", "fast")

@@ -30,6 +30,7 @@ from .decision import evaluate_collaboration_voi
 from .deliberation import decide_deliberation_level
 from .ledger import Ledger
 from .models import BudgetSnapshot, RoutingDecision, TaskSpec
+from .policy import build_role_denylist
 from .statistics import percentile
 from .scheduler import (
     _estimate_pricing_prior_usd,
@@ -897,6 +898,8 @@ def _select_models_for_roles(
     forbid_unverified_high = bool(guardrails.get("forbid_unverified_model_exploration_on_high_risk", True))
     rng = random.Random(rng_seed)
     tier_index, has_tiers = _build_tier_index(tunable)
+    role_denylist = build_role_denylist(tunable)
+    role_denied_pairs: List[str] = []
 
     excluded: Dict[str, str] = {}
     warnings: List[str] = []
@@ -971,6 +974,9 @@ def _select_models_for_roles(
         scored_for_role: List[Tuple[int, int, float, str, str, float, float, str, str]] = []
 
         for model_id in eligible:
+            if slot_role in role_denylist.get(model_id, ()):
+                role_denied_pairs.append(f"{model_id}:{slot_role}")
+                continue
             tier_name = tier_index.get(model_id, "unassigned")
             tier_rank = tier_rank_map.get(tier_name, _DEFAULT_TIER_UNASSIGNED_RANK) if has_tiers else 0
             tie_hash = _stable_hash(tie_seed, task.task_id, slot_role, model_id)
@@ -1039,7 +1045,17 @@ def _select_models_for_roles(
                     if (b[5] > a[5] and b[6] <= a[6]) or (b[5] >= a[5] * 2.0 and b[6] <= a[6] * 1.1):
                         scored_for_role[i], scored_for_role[i + 1] = b, a
 
+        if eligible and not scored_for_role and role_denylist:
+            warnings.append(
+                f"All eligible candidate models are excluded from role '{slot_role}' "
+                "by tunable.role_denylist; leaving slot unfilled (no fallback to denied model)."
+            )
         role_scores[slot_role] = scored_for_role
+
+    if role_denied_pairs:
+        warnings.append(
+            "Excluded by tunable.role_denylist: " + ", ".join(sorted(set(role_denied_pairs))) + "."
+        )
 
     if pricing_prior_models:
         warnings.append(
@@ -1121,7 +1137,7 @@ def _select_models_for_roles(
             slot_role, prefer_exploration=(exploration_triggered and idx == 0)
         )
         if chosen is None:
-            break
+            continue
         model_id, tier_name, cal_status = chosen
         selected.append(model_id)
         used_models.add(model_id)

@@ -1865,7 +1865,7 @@ class Ledger:
         row = self._conn.execute(
             """
             SELECT event_type, payload_json FROM audit_events
-            WHERE event_type IN ('policy_activated', 'policy_rolled_back', 'policy_pricing_updated', 'policy_model_tiers_updated')
+            WHERE event_type IN ('policy_activated', 'policy_rolled_back', 'policy_pricing_updated', 'policy_model_tiers_updated', 'policy_role_denylist_updated')
             ORDER BY id DESC LIMIT 1
             """
         ).fetchone()
