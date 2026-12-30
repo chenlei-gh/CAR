@@ -404,9 +404,14 @@ def _task_from_dict(data: Dict[str, Any]) -> TaskSpec:
     if metadata is not None and not isinstance(metadata, dict):
         raise TaskInputError(f"metadata must be a JSON object, got {type(metadata).__name__}.")
     task_id = data.get("task_id") or f"task_{uuid.uuid4().hex[:10]}"
+    task_class = data.get("task_class", "standard_bugfix")
+    if not isinstance(task_class, str) or task_class not in TASK_CLASSES:
+        raise TaskInputError(
+            f"Unknown task_class {task_class!r}. Allowed values: {', '.join(TASK_CLASSES)}."
+        )
     return TaskSpec(
         task_id=task_id,
-        task_class=data.get("task_class", "standard_bugfix"),
+        task_class=task_class,
         summary=data.get("summary", ""),
         risk_level=data.get("risk_level", "low"),
         reversible=_parse_bool(data.get("reversible"), "reversible", default=True),

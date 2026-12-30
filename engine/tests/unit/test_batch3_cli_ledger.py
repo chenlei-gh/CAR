@@ -165,6 +165,20 @@ class TestCliHardening(unittest.TestCase):
             self.assertNotIn("decision_snapshot", payload)
             self.assertNotIn("voi_assessment", payload)
 
+    def test_route_rejects_unknown_task_class_with_exit_code_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            _run_cli(data_dir, "init")
+            task_json = json.dumps({
+                "task_id": "t_bad_cls",
+                "task_class": "architecture",
+                "summary": "Legacy class name",
+            })
+            code, payload = _run_cli(data_dir, "route", "--input", task_json, "--models", "p/model-a")
+            self.assertEqual(code, 2, msg=payload)
+            self.assertEqual(payload.get("error"), "TaskInputError")
+            self.assertIn("arch_decision", payload.get("message", ""))
+
     def test_record_call_rejects_invalid_payloads_with_exit_code_2(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)

@@ -171,7 +171,7 @@ class TestReliabilityP0P1(unittest.TestCase):
         policy = load_default_policy()
         task_empty = TaskSpec(
             task_id="t_strict_empty",
-            task_class="architecture",
+            task_class="arch_decision",
             summary="Complex design",
             risk_level="high",
             reversible=False,
@@ -268,7 +268,7 @@ class TestReliabilityP0P1(unittest.TestCase):
             _run_cli(["--data-dir", str(data_dir), "init"])
             task_payload = {
                 "task_id": "t_snap_1",
-                "task_class": "debugging",
+                "task_class": "standard_bugfix",
                 "summary": "Snapshot replay task",
                 "risk_level": "medium",
                 "reversible": True,
@@ -290,7 +290,7 @@ class TestReliabilityP0P1(unittest.TestCase):
                 # Insert legacy row without decision_snapshot.
                 ledger.record_task(
                     task_id="t_legacy_1",
-                    task_class="debugging",
+                    task_class="standard_bugfix",
                     risk_level="low",
                     reversible=True,
                     mode="auto",
@@ -305,7 +305,7 @@ class TestReliabilityP0P1(unittest.TestCase):
                     tid = f"hist_fail_{i}"
                     ledger.record_task(
                         task_id=tid,
-                        task_class="debugging",
+                        task_class="standard_bugfix",
                         risk_level="medium",
                         reversible=True,
                         mode="auto",
@@ -352,7 +352,7 @@ class TestReliabilityP0P1(unittest.TestCase):
             _run_cli(["--data-dir", str(data_dir), "init"])
             task = {
                 "task_id": "wf_1",
-                "task_class": "architecture",
+                "task_class": "arch_decision",
                 "summary": "Evaluate storage design",
                 "risk_level": "high",
                 "reversible": False,
@@ -497,7 +497,7 @@ class TestReliabilityP0P1(unittest.TestCase):
             _run_cli(["--data-dir", str(data_dir), "init"])
             task = {
                 "task_id": "wf_lock_1",
-                "task_class": "architecture",
+                "task_class": "arch_decision",
                 "summary": "Lock hash check",
                 "risk_level": "high",
                 "reversible": False,
@@ -550,7 +550,7 @@ class TestReliabilityP0P1(unittest.TestCase):
             _run_cli(["--data-dir", str(data_dir), "init"])
             task = {
                 "task_id": "wf_ver_gate",
-                "task_class": "architecture",
+                "task_class": "arch_decision",
                 "summary": "Verify gate check",
                 "risk_level": "high",
                 "reversible": False,
@@ -600,7 +600,7 @@ class TestReliabilityP0P1(unittest.TestCase):
             with Ledger(Path(tmp) / "ledger.sqlite3") as ledger:
                 task = TaskSpec(
                     task_id="wf_atomic_1",
-                    task_class="architecture",
+                    task_class="arch_decision",
                     summary="Atomic workflow commit",
                     risk_level="high",
                     reversible=False,
@@ -764,7 +764,7 @@ class TestReliabilityP0P1(unittest.TestCase):
             with Ledger(Path(tmp) / "ledger.sqlite3") as ledger:
                 task = TaskSpec(
                     task_id="wf_div_1",
-                    task_class="architecture",
+                    task_class="arch_decision",
                     summary="Divergent proposals",
                     risk_level="high",
                     reversible=False,
@@ -811,7 +811,7 @@ class TestReliabilityP0P1(unittest.TestCase):
                 # Resolving via tool_verify with selected_action and re-verifying allows finalize.
                 task2 = TaskSpec(
                     task_id="wf_div_2",
-                    task_class="architecture",
+                    task_class="arch_decision",
                     summary="Divergent proposals resolved",
                     risk_level="high",
                     reversible=False,
@@ -852,7 +852,7 @@ class TestReliabilityP0P1(unittest.TestCase):
             with Ledger(Path(tmp) / "ledger.sqlite3") as ledger:
                 task = TaskSpec(
                     task_id="wf_ver_bind",
-                    task_class="architecture",
+                    task_class="arch_decision",
                     summary="Verification revision binding",
                     risk_level="high",
                     reversible=False,
@@ -1390,7 +1390,7 @@ class TestReliabilityP0P1(unittest.TestCase):
             with Ledger(Path(tmp) / "ledger.sqlite3") as ledger:
                 task = TaskSpec(
                     task_id="wf_dis_cross",
-                    task_class="architecture",
+                    task_class="arch_decision",
                     summary="Cross-stage disagreement check",
                     risk_level="high",
                     reversible=False,
@@ -1450,7 +1450,7 @@ class TestReliabilityP0P1(unittest.TestCase):
                 # Re-run a clean workflow resolving explicitly in phase4 with evidence_refs.
                 task2 = TaskSpec(
                     task_id="wf_dis_resolved",
-                    task_class="architecture",
+                    task_class="arch_decision",
                     summary="Cross-stage disagreement resolved in phase4",
                     risk_level="high",
                     reversible=False,
@@ -1681,7 +1681,7 @@ class TestReliabilityP0P1(unittest.TestCase):
             with Ledger(db_path) as ledger:
                 task = TaskSpec(
                     task_id="wf_p4_rec",
-                    task_class="architecture",
+                    task_class="arch_decision",
                     summary="Phase 4 recovery with strict evidence validation",
                     risk_level="high",
                     reversible=False,
@@ -1780,7 +1780,7 @@ class TestReliabilityP0P1(unittest.TestCase):
             with Ledger(db_path) as ledger:
                 pref_task = TaskSpec(
                     task_id="wf_pref",
-                    task_class="architecture",
+                    task_class="arch_decision",
                     summary="Risk preference conflict",
                     risk_level="high",
                     reversible=False,
@@ -1961,7 +1961,7 @@ class TestReliabilityP0P1(unittest.TestCase):
             with Ledger(Path(tmp) / "ledger.sqlite3") as ledger:
                 task = TaskSpec(
                     task_id="wf_tv_pref",
-                    task_class="architecture",
+                    task_class="arch_decision",
                     summary="Risk preference conflict via tool_verify",
                     risk_level="high",
                     reversible=False,
@@ -2010,7 +2010,7 @@ class TestReliabilityP0P1(unittest.TestCase):
             with Ledger(Path(tmp) / "ledger.sqlite3") as ledger:
                 task = TaskSpec(
                     task_id="wf_tv_hist",
-                    task_class="architecture",
+                    task_class="arch_decision",
                     summary="Historical tool_verify must not override later resolution",
                     risk_level="high",
                     reversible=False,
@@ -2156,7 +2156,7 @@ class TestReliabilityP0P1(unittest.TestCase):
             with Ledger(Path(tmp) / "ledger.sqlite3") as ledger:
                 task = TaskSpec(
                     task_id="wf_tv_reopen",
-                    task_class="architecture",
+                    task_class="arch_decision",
                     summary="Resolved disagreement must stay resolved",
                     risk_level="high",
                     reversible=False,
