@@ -179,6 +179,81 @@ class TestCliHardening(unittest.TestCase):
             self.assertEqual(payload.get("error"), "TaskInputError")
             self.assertIn("arch_decision", payload.get("message", ""))
 
+    def test_validate_deliberation_validate_subtasks_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            _run_cli(data_dir, "init")
+
+            valid_payload = {
+                "subtasks": [
+                    {"id": "s1", "goal": "Audit routing", "scope": "routing.py"},
+                    {"id": "s2", "goal": "Audit ledger", "scope": "ledger.py"},
+                ]
+            }
+            code_ok, out_ok = _run_cli(
+                data_dir, "validate-deliberation", "--mode", "validate-subtasks", "--input", json.dumps(valid_payload)
+            )
+            self.assertEqual(code_ok, 0, msg=out_ok)
+            self.assertTrue(out_ok["valid"])
+            self.assertEqual(out_ok["errors"], [])
+
+            code_list_ok, out_list_ok = _run_cli(
+                data_dir,
+                "validate-deliberation",
+                "--mode",
+                "validate-subtasks",
+                "--input",
+                json.dumps(valid_payload["subtasks"]),
+            )
+            self.assertEqual(code_list_ok, 0, msg=out_list_ok)
+            self.assertTrue(out_list_ok["valid"])
+
+            bad_payload = {
+                "subtasks": [
+                    {"id": "dup", "goal": "One", "scope": "a.py"},
+                    {"id": "dup", "goal": "", "scope": "b.py"},
+                ]
+            }
+            code_bad, out_bad = _run_cli(
+                data_dir, "validate-deliberation", "--mode", "validate-subtasks", "--input", json.dumps(bad_payload)
+            )
+            self.assertEqual(code_bad, 2, msg=out_bad)
+            self.assertFalse(out_bad["valid"])
+            self.assertGreaterEqual(len(out_bad["errors"]), 2)
+
+    def test_shadow_accepts_active_alias_and_policy_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            _run_cli(data_dir, "init")
+            task_json = json.dumps({
+                "task_id": "t_shadow_ref",
+                "task_class": "simple_edit",
+                "summary": "Check active alias",
+                "risk_level": "low",
+                "reversible": True,
+                "mode": "auto",
+            })
+
+            code_active, out_active = _run_cli(
+                data_dir, "shadow", "--candidate", "active", "--input", task_json, "--models", "p/model-a"
+            )
+            self.assertEqual(code_active, 0, msg=out_active)
+            self.assertFalse(out_active["differs"])
+            self.assertEqual(out_active["baseline_version"], out_active["candidate_version"])
+
+            policy_file = data_dir / "policies" / "active.json"
+            code_file, out_file = _run_cli(
+                data_dir, "shadow", "--candidate", str(policy_file), "--input", task_json, "--models", "p/model-a"
+            )
+            self.assertEqual(code_file, 0, msg=out_file)
+            self.assertFalse(out_file["differs"])
+
+            code_bad, out_bad = _run_cli(
+                data_dir, "shadow", "--candidate", "no-such-version", "--input", task_json, "--models", "p/model-a"
+            )
+            self.assertNotEqual(code_bad, 0)
+            self.assertEqual(out_bad.get("error"), "PolicyError")
+
     def test_record_call_rejects_invalid_payloads_with_exit_code_2(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)

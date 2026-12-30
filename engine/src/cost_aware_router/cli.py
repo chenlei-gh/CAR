@@ -27,6 +27,7 @@ from .deliberation import (
     lock_initial_proposals,
     validate_phase1_response,
     validate_phase3_response,
+    validate_subtasks_proposal,
     verify_initial_proposals_lock,
     workflow_finalize,
     workflow_next,
@@ -469,7 +470,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_vd = sub.add_parser(
         "validate-deliberation",
-        help="Validate responses, deduplicate evidence, anonymize/lock proposals, or classify disagreement.",
+        help="Validate responses/subtasks, deduplicate evidence, anonymize/lock proposals, or classify disagreement.",
     )
     p_vd.add_argument(
         "--mode",
@@ -483,6 +484,7 @@ def build_parser() -> argparse.ArgumentParser:
             "lock-proposals",
             "verify-lock",
             "classify-disagreement",
+            "validate-subtasks",
         ),
     )
     p_vd.add_argument("--input", required=True, help="JSON payload string, file path, or '-'.")
@@ -1102,6 +1104,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.mode == "classify-disagreement":
                 props = payload if isinstance(payload, list) else payload.get("proposals", [])
                 return _emit(classify_disagreement(props))
+            if args.mode == "validate-subtasks":
+                subtasks = (
+                    payload
+                    if isinstance(payload, list)
+                    else (payload.get("subtasks") if isinstance(payload, dict) else None)
+                )
+                errors = validate_subtasks_proposal(subtasks)
+                return _emit({"valid": not errors, "errors": errors}, 0 if not errors else 2)
 
         if args.command == "sampling" and args.sampling_cmd == "health":
             avail = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else []
@@ -1528,12 +1538,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             if args.command == "shadow":
                 task = _task_from_dict(_load_json_arg(args.input))
-                cand_entry = ledger.get_policy_version(args.candidate_version)
-                if not cand_entry:
-                    raise PolicyError(f"Unknown candidate policy version: {args.candidate_version}")
+                cand_policy = _resolve_policy_ref(args.candidate_version, ledger, policy)
                 models = [m.strip() for m in args.models.split(",") if m.strip()]
                 cmp_res = compare_shadow_policies(
-                    task, policy, cand_entry["policy"], available_models=models, ledger=ledger
+                    task, policy, cand_policy, available_models=models, ledger=ledger
                 )
                 if args.record:
                     try:
