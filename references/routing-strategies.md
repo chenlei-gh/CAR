@@ -45,7 +45,7 @@ For complex tasks, route distinct execution phases independently when their capa
 
 ### Split Decision (Required for Large Tasks)
 
-See `../SKILL.md` → "Decision Checkpoint" (Explore / Implement / Reassess & Stall) and "Hard Rules" (bounds: depth **1**, at most **3 concurrent subagents**, least-privilege) for the authoritative split, dispatch, and recovery rules. Always assess splitting for large tasks; default to splitting independent work and stay unsplit only for a stated coupling, overhead, risk, or authorization reason.
+See `../SKILL.md` → "Decision Checkpoint" (Explore / Implement / Reassess & Stall) and "Hard Rules" (bounds: depth **1**, at most **3 concurrent subagents**, least-privilege) for the authoritative split, dispatch, and recovery rules. Always assess splitting for large tasks; default to splitting independent work and stay unsplit only for a stated coupling, overhead, risk, or authorization reason. When subtasks share contracts or core files (e.g., ports, composition root, migrations, schemas), treat closing those shared files as a small serial parent slice first, then re-evaluate remaining independent files for parallel dispatch; do not reject parallelism solely because files sit in the same package/compilation unit.
 
 | Phase | Primary Capabilities | Typical Route |
 |---|---|---|

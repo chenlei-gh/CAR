@@ -30,16 +30,17 @@ After initial scoping and **before** broad reads or edits, choose one: direct (w
 | **L4** | External provider/agent | Required tool/modality unavailable natively |
 
 - **Explore:** Keep quick lookups in L1. For ≥2 independent deep investigations, use parallel read-only researchers returning cited summaries, not raw dumps.
-- **Implement:** Freeze shared contracts first. For ≥2 ready independent slices, proactively dispatch concurrent authorized executors only for disjoint files/resources; serialize shared locks, DBs, builds, and generated files.
-- **Reassess & Stall:** Stop repeating scans after 2 batches without new evidence or unchanged rereads; name the gap and act, delegate boundedly, or block. At phase changes, stalls, or compaction, preserve verified results and re-plan only remaining work (announce changes as `路由调整`). On compaction, resume from observable state, check outstanding sessions and event IDs before retrying, and post verified progress + next action once.
+- **Implement:** Two-phase split — when tasks touch shared contracts/files (ports, composition root, schema, generated code), first close them in a small serial slice on the parent, then re-evaluate remaining independent files for concurrent authorized executors with disjoint write sets. Do **not** cite same-package compilation coupling as a default reason to stay fully serial; stay L1 only when no clean disjoint write set remains or dispatch overhead exceeds payoff. Serialize shared locks, DBs, builds, and generated files.
+- **Deliberation Self-Check (D0–D3, AI-Initiated):** Do **not** wait for the user to ask for discussion. Before irreversible/design-sensitive execution or when facing unresolved trade-offs, self-check against deterministic tools first: tool-verifiable fact → **D0** (check directly); high-impact irreversible decision with material uncertainty and no cheap tool check → **D2** (**D3** if active disagreement); mutually exclusive architectural trade-off or unresolved disagreement → **D1/D2**; high-impact reversible decision or material uncertainty that cheap tools cannot settle → **D1** (one independent reviewer); low-risk reversible task → **D0**. Load `multi-model-deliberation/SKILL.md` whenever D1–D3 triggers.
+- **Reassess & Stall:** Stop repeating scans after 2 batches without new evidence or unchanged rereads; name the gap and act, delegate boundedly, or block. At phase changes, stalls, or compaction, preserve verified results and re-plan only remaining work (announce changes as `路由调整`). On compaction, resume from observable state, **re-read authoritative on-disk constraints/docs before acting (never trust compacted summaries' restatement of prohibitions or dispatch rules)**, check outstanding sessions and event IDs before retrying, and post verified progress + next action once.
 - **Modes:** `auto` (default), `economy`, `balanced`, `quality`, `speed`. Modes shift weights only; none weaken correctness, safety, verification, or authorization.
-- **Notice:** Post one visible notice even with 0 subagents (suppress on Fast Path, child agents, and output-only contracts). Add the `主代理` line **only** if the current host explicitly supplies the active model name — never print placeholders or query stores just for it:
+- **Notice:** Post one visible, auditable notice even with 0 subagents (suppress on Fast Path, child agents, and output-only contracts). Always include the path (`L0–L4`), `D0–D3` gate rationale, and either the split plan (slices/roles) or the **specific constraint** keeping work unsplit — never hide skip reasons only in thinking. Add the `主代理` line **only** if the current host explicitly supplies the active model name — never print placeholders or query stores just for it:
 
-> \* 路由决策 · 单模型执行，两处修改涉及同一文件
+> \* 路由决策 · L1/D0 单模型执行，两处修改涉及同一文件且可测可逆
 
 > \* 主代理 · <host-supplied name>
 >
-> \* 路由决策 · 计划并行实现，两模块写入范围互不重叠
+> \* 路由决策 · L3/D0 并行 2 切片（写集互不重叠），共享契约已收口
 
 ## Hard Rules
 
@@ -62,12 +63,12 @@ Other skills, roles, and references link here rather than repeating these rules.
 - **Recap:** Single item inline. For batches: `* 已验证 1/2 · 阻塞 1`, then one line per item with blockers first (`* 阻塞 · 02 接口审查 · 缺少契约`), using `已验证` / `待验证` / `部分通过` / `失败` / `阻塞`, then list role and exact requested ID once below.
 - **Empty/invalid output stop-loss:** If a subagent returns only thinking/reasoning tags or unusable output, retry once on the same model/session; on repeat failure, switch to another eligible model or local deterministic check. Record each failed attempt separately.
 
-## Local Engine & Recording (Optional)
+## Local Engine & Recording
 
 When an initialized `car` CLI is available and local logging is authorized:
 
 - **Planning (optional, complex phases):** `car models --health` once per relevant phase when timings matter; `car route --explain` for the current phase only (stop and request authorization if `execution_allowed` is `false`/`blocked`; never dispatch directly from a shadow or cascade proposal).
-- **Recording:** Prefer one atomic `car sample record --input <json>` with top-level `task` (dict), `attempts` (list; failures/timeouts/retries separately), `outcome` (dict), and `attributions` (list). Minimal example (valid `contribution`: `initial_correct|initial_flawed|caught_defect|fixed_defect|valid_arbitration|sycophantic_flip|negative_flip|unknown`):
+- **Recording (required on dispatch/retry/escalation/deliberation):** Whenever a task uses `spawn_agent`, retries, model escalation, or `D1–D3` deliberation, record **before finalizing** via one atomic `car sample record --input <json>` (pure L0/L1 single-pass work may skip). If recording is skipped due to unavailable CLI/ledger or missing authorization, explicitly state `记录已跳过：<原因>` in the closing summary instead of staying silent. Top-level fields: `task` (dict), `attempts` (list; failures/timeouts/retries separately), `outcome` (dict), and `attributions` (list). Minimal example (valid `contribution`: `initial_correct|initial_flawed|caught_defect|fixed_defect|valid_arbitration|sycophantic_flip|negative_flip|unknown`):
   ```json
   {"task":{"task_id":"t1","task_class":"standard_bugfix","risk_level":"low"},
    "attempts":[{"call_id":"c1","role":"executor","model_id":"<exact-id>","status":"completed"}],

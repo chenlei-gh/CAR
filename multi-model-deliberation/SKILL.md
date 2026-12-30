@@ -26,7 +26,16 @@ Skip this skill and handle directly when **any** of the following holds:
 - The question is purely factual and verifiable directly with tools (code, tests, schemas, docs).
 - The task is low-risk, easily reversible, and has an obvious solution.
 - A single check or edit settles the uncertainty faster than multiple model calls.
-- The user did not ask for deliberation, no material disagreement exists, **and** the decision is not high-impact/hard-to-reverse with material uncertainty (for high-impact irreversible decisions that cheap tool checks cannot settle, trigger `D1`/`D2` even without prior disagreement).
+- The user did not ask for deliberation, no material disagreement exists, risk is not `high`, **and** no material uncertainty remains beyond cheap tool checks (see **Self-Triggered Gate** below — never wait solely for the user to ask).
+
+## Self-Triggered Gate (AI-Initiated — Do Not Wait for the User)
+
+Human requests are optional triggers, never a prerequisite. The AI must self-initiate deliberation whenever tools cannot cheaply settle the question (aligned with `engine/src/cost_aware_router/deliberation.py`):
+
+1. **High-impact + irreversible + material uncertainty** → self-trigger **D2** (**D3** if active disagreement exists).
+2. **Active material disagreement or mutually exclusive architectural trade-off** → self-trigger **D2** (or **D1** if `low` risk).
+3. **High-impact reversible decision, or material uncertainty that cheap tool checks cannot settle** → self-trigger **D1** (one independent reviewer; do not wait for prior conflict).
+4. **Deterministic tool check settles the fact** (and user did not request debate) → stay **D0** and run the tool check directly.
 
 ## Deliberation Levels (Distinct from Execution Paths)
 

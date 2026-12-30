@@ -15,6 +15,8 @@ Classify context before passing, compressing, or pruning:
 
 Do not let compression erase uncertainty, known failures, rejected options, or safety constraints.
 
+**Compaction rule:** Treat constraint/prohibition/policy restatements inside a compaction summary as potentially stale paraphrases. After compaction, re-read the authoritative on-disk docs/configs before deciding dispatch, parallelism, or prohibitions.
+
 ## 2. Structured Subagent Handoff Brief
 
 Do **not** blindly forward the entire conversation history. Provide a compact brief containing only what the subtask needs:
