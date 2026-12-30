@@ -175,10 +175,10 @@ class TestParallelPhaseGates(unittest.TestCase):
         for level in ("external_write", "destructive"):
             task = _write_task("refactor_large", 3, task_id=f"pp_xw_{level}", side_effect_level=level)
             dec = route_task(task, policy, available_models=MODELS)
-            self.assertEqual(dec.roles, ["reviewer"], level)
-            self.assertEqual(dec.phase_plan["status"], "withheld", level)
-            self.assertEqual(dec.phase_plan["write_role_gate"]["action"], "removed_all_executors", level)
-            # Pre-existing authorization gate is untouched.
+            self.assertEqual(dec.roles, [], level)
+            self.assertEqual(dec.execution_path, "blocked", level)
+            self.assertFalse(dec.execution_allowed, level)
+            self.assertEqual(dec.decision_snapshot["autonomy"]["level"], "A4", level)
             self.assertTrue(dec.requires_authorization, level)
 
     def test_irreversible_write_is_not_authorized(self) -> None:

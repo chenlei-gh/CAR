@@ -28,7 +28,6 @@ from .capabilities import (
     lookup_calibrated_score,
 )
 from .decision import evaluate_collaboration_voi
-from .deliberation import decide_deliberation_level
 from .ledger import Ledger
 from .models import BudgetSnapshot, RoutingDecision, TaskSpec
 from .policy import build_role_denylist
@@ -78,14 +77,13 @@ def route_task(
         )
         effective_budget_usd = max_budget_cap
 
-    requires_auth = task.side_effect_level in ("external_write", "destructive")
+    gate = decide_autonomy_for_task(task, tunable, frozen_guardrails=guardrails)
+    requires_auth = gate.requires_user_confirmation
+    blocked = gate.level == "A4"
     if requires_auth:
-        warnings.append(
-            f"side_effect_level={task.side_effect_level} requires explicit user authorization before execution"
-        )
+        warnings.append(gate.reason)
 
-    # Step 1: Fast Path check
-    if _is_fast_path(task):
+    if blocked or (gate.deliberation_level == "D0" and _is_fast_path(task)):
         fast_voi = evaluate_collaboration_voi(
             task,
             profiles={},
@@ -98,13 +96,12 @@ def route_task(
             "available_models": list(available_models or []),
             "policy_version": policy_version,
             "capability_profiles": {},
-            "autonomy": decide_autonomy_for_task(
-                task, tunable, deliberation_level="D0", frozen_guardrails=guardrails
-            ).to_dict(),
+            "autonomy": gate.to_dict(),
+            "role_assignments": [],
         }
         return RoutingDecision(
             task_id=task.task_id,
-            execution_path="L0" if task.task_class == "simple_qa" else "L1",
+            execution_path="blocked" if blocked else ("L0" if task.task_class == "simple_qa" else "L1"),
             deliberation_level="D0",
             roles=[],
             selected_models=[],
@@ -114,9 +111,9 @@ def route_task(
             is_exploration=False,
             policy_version=policy_version,
             system_mode=system_mode,
-            reason="Fast Path: low-risk, obvious task handled directly by native main agent with 0 subagents.",
+            reason=gate.reason if blocked else "Fast Path: low-risk, obvious task handled directly by native main agent with 0 subagents.",
             advisory_only=True,
-            fast_path=True,
+            fast_path=not blocked,
             requires_authorization=requires_auth,
             budget_plan={
                 "budget_mode": task.budget_mode,
@@ -128,20 +125,15 @@ def route_task(
                 "host_enforcement": "advisory_for_native_zed_calls",
             },
             warnings=warnings,
-            execution_allowed=True,
+            execution_allowed=not blocked,
             proposed_models=[],
             voi_assessment=fast_voi,
             decision_snapshot=fast_snapshot,
         )
 
-    # Step 2: Deliberation level (with fixed D0 rule & frozen guardrails)
-    delib = decide_deliberation_level(task, tunable=tunable, frozen_guardrails=guardrails)
-
-    # Step 3: Role selection
-    roles: List[str] = []
-    if delib.roles:
-        roles.extend(delib.roles)
-    else:
+    roles = list(gate.recommended_roles)
+    # D0 must not restore the default panel that deliberation explicitly skipped.
+    if not roles and task.task_class not in ("arch_decision", "conflict_resolution", "high_impact_decision"):
         role_defaults = tunable.get("role_defaults", {})
         roles.extend(role_defaults.get(task.task_class, []))
 
@@ -191,14 +183,14 @@ def route_task(
     # Step 4: Execution path (L0-L4)
     if len(roles) == 0:
         execution_path = "L1"
-        reason = delib.reason
+        reason = gate.reason
     elif len(roles) == 1:
         execution_path = "L2"
-        reason = f"Single specialist role ({roles[0]}): {delib.reason}"
+        reason = f"Single specialist role ({roles[0]}): {gate.reason}"
     else:
         execution_path = "L3"
         mode = "Parallel" if any(p["parallel"] for p in phases) else "Sequential"
-        reason = f"{mode} role plan ({', '.join(roles)}): {delib.reason}"
+        reason = f"{mode} role plan ({', '.join(roles)}): {gate.reason}"
 
     # Step 5: Model selection (progressive, cautious, anti-selection-bias)
     candidates = list(available_models or [])
@@ -237,7 +229,7 @@ def route_task(
             task=task,
             policy=policy,
             rng_seed=rng_seed,
-            deliberation_level=delib.level,
+            deliberation_level=gate.deliberation_level,
         )
         if run_scheduler:
             groups = []
@@ -410,16 +402,21 @@ def route_task(
         slot_models = [None] * len(roles)
         reason = f"Blocked by strict budget preflight: {budget_plan.get('strict_preflight_reason')}"
 
-    if (scheduler_blocked or (roles and candidates and not selected)) and execution_allowed:
+    missing_roles = [role for role, model in zip(roles, slot_models) if not model]
+    panel = [model for role, model in zip(roles, slot_models) if role in gate.recommended_roles and model]
+    incomplete_panel = len(set(panel)) < len(gate.recommended_roles)
+    if missing_roles:
+        warnings.append(f"Incomplete role assignment: unassigned role slot(s) {', '.join(missing_roles)}.")
+    if execution_allowed and (scheduler_blocked or incomplete_panel or (roles and candidates and not selected)):
         execution_allowed = False
         execution_path = "blocked"
-        reason = "No complete eligible assignment; do not dispatch a partial plan."
-    if roles and selected and any(m is None for m in slot_models):
-        missing_roles = [r for r, m in zip(roles, slot_models) if m is None]
-        warnings.append(
-            f"Incomplete role assignment: unassigned role slot(s) {', '.join(missing_roles)}; "
-            "do not zip roles with selected_models positionally."
-        )
+        selected = []
+        reason = "Incomplete role assignment; supply eligible models and reroute before dispatch."
+    if requires_auth and execution_allowed:
+        execution_allowed = False
+        execution_path = "blocked"
+        selected = []
+        reason = gate.reason
     if system_mode == "observe":
         warnings.append("system_mode=observe: recommendation logged for observation only.")
 
@@ -429,19 +426,13 @@ def route_task(
         "policy_version": policy_version,
         "capability_profiles": observed if run_scheduler else profiles,
         "role_assignments": [[r, m] for r, m in zip(roles, slot_models)],
-        "autonomy": decide_autonomy_for_task(
-            task,
-            tunable,
-            deliberation_level=delib.level,
-            deliberation_roles=list(delib.roles),
-            frozen_guardrails=guardrails,
-        ).to_dict(),
+        "autonomy": gate.to_dict(),
     }
 
     return RoutingDecision(
         task_id=task.task_id,
         execution_path=execution_path,
-        deliberation_level=delib.level,
+        deliberation_level=gate.deliberation_level,
         roles=roles,
         selected_models=selected,
         candidate_models=candidates,

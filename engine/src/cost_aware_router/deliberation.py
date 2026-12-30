@@ -206,7 +206,11 @@ def decide_deliberation_level(
     max_extra = max(0, min(int(cfg.get("max_extra_rounds", extra_cap)), extra_cap))
 
     # Tool-verifiable factual questions skip debate even if risky (verify first).
-    if task.deterministic_check_sufficient and not task.user_requested_deliberation:
+    dtype = task.metadata.get("decision_type")
+    factual = dtype == "factual_check" or (dtype is None and task.task_class == "simple_qa")
+    if (task.deterministic_check_sufficient or (
+        factual and not task.material_uncertainty and not task.existing_disagreement
+    )) and not task.user_requested_deliberation:
         return DeliberationPlan(
             level="D0",
             roles=[],
@@ -270,7 +274,7 @@ def decide_deliberation_level(
         )
 
     # Active material disagreement or architecture trade-off.
-    if task.existing_disagreement or task.task_class in ("arch_decision", "conflict_resolution"):
+    if task.existing_disagreement or dtype == "architecture_tradeoff" or task.task_class in ("arch_decision", "conflict_resolution"):
         roles = ["reviewer", "critic"] if task.risk_level != "low" else ["reviewer"]
         level = "D2" if len(roles) >= 2 else "D1"
         if task.task_class == "conflict_resolution" and task.deterministic_check_sufficient is False:
@@ -290,12 +294,12 @@ def decide_deliberation_level(
     # High-impact reversible or medium-risk with material uncertainty -> D1 without waiting for conflict.
     if (task.risk_level == "high" and high_impact_d1) or (
         task.material_uncertainty and not task.deterministic_check_sufficient
-    ) or task.user_requested_deliberation:
+    ) or task.user_requested_deliberation or not task.reversible or cfg.get("autonomy_mode") == "conservative":
         return DeliberationPlan(
             level="D1",
             roles=["reviewer"],
             reason=(
-                "Material uncertainty or high impact cannot be settled by a cheap deterministic check; "
+                "Risk, uncertainty or review policy calls for independent verification; "
                 "run one independent review (D1) even with no pre-existing disagreement."
             ),
             requires_cross_exam_if_divergent=True,

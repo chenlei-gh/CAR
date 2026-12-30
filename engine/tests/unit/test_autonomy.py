@@ -345,6 +345,41 @@ class AutonomyDecisionTest(unittest.TestCase):
         self.assertEqual(routed.decision_snapshot["role_assignments"], [["reviewer", None], ["verifier", "p1/only-verifier"]])
         self.assertTrue(any("Incomplete role assignment" in w for w in routed.warnings))
 
+    def test_route_gate_precedes_fast_path_and_model_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for cls in ("simple_qa", "standard_bugfix"):
+                for meta in ({"requires_authorization": True}, {"decision_type": "business_rule"},
+                             {"decision_type": "requirement_ambiguity"}):
+                    task = TaskSpec(task_id="gate", task_class=cls, metadata=meta,
+                                    deterministic_check_sufficient=True)
+                    code, out = _run_cli("--data-dir", tmp, "route", "--models", "p/a,p/b",
+                                         "--input", json.dumps(task.to_dict()))
+                    self.assertEqual(code, 2, out)
+                    self.assertEqual(out["execution_path"], "blocked")
+                    self.assertFalse(out["execution_allowed"])
+                    self.assertTrue(out["requires_authorization"])
+                    self.assertEqual(out["selected_models"], [])
+                    gate = out["decision_snapshot"]["autonomy"]
+                    self.assertEqual(gate["level"], "A4")
+                    self.assertEqual(gate["decision_type"], meta.get("decision_type", "factual_check"))
+
+    def test_panel_completeness_and_d0(self) -> None:
+        policy = load_default_policy()
+        task = TaskSpec(task_id="arch", task_class="arch_decision", risk_level="low")
+        direct = route_task(task, policy, available_models=["p/a"])
+        self.assertEqual(direct.decision_snapshot["autonomy"]["deliberation_level"], "D0")
+        self.assertEqual(direct.roles, [])
+        self.assertTrue(direct.execution_allowed)
+        task.risk_level = "medium"
+        for models in ([], ["p/a"], ["p/a", "p/a"], ["p/a", "q/b"]):
+            routed = route_task(task, policy, available_models=models)
+            self.assertEqual(routed.deliberation_level, "D2")
+            self.assertEqual(routed.execution_allowed, len(set(models)) == 2)
+            self.assertFalse(routed.requires_authorization)
+            if not routed.execution_allowed:
+                self.assertEqual(routed.selected_models, [])
+                self.assertEqual(routed.execution_path, "blocked")
+
     def test_ledger_evolution_and_stats(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -556,7 +591,9 @@ class AutonomyDecisionTest(unittest.TestCase):
             )
             self.assertEqual(code, 0)
             self.assertEqual(dec_partial["recommended_roles"], ["reviewer", "verifier"])
-            self.assertEqual(dec_partial["suggested_models"], [["verifier", "p1/only-verifier"]])
+            self.assertFalse(dec_partial["execution_allowed"])
+            self.assertEqual(dec_partial["suggested_models"], [])
+            self.assertEqual(dec_partial["proposed_models"], [["verifier", "p1/only-verifier"]])
             self.assertEqual(dec_partial["unassigned_roles"], ["reviewer"])
 
             code, stats = _run_cli("--data-dir", tmp, "autonomy", "stats")

@@ -138,7 +138,7 @@ If evidence genuinely cannot distinguish the top options:
 - Recommend the **minimal discriminating experiment** to settle it, OR
 - Ask the user **one focused decision question** only when the blocker is a user preference, risk appetite, or authorization boundary.
 
-**Continuing execution after deliberation (A2/A3):** When deliberation reaches an evidence-backed conclusion and the next step stays **within existing task authorization** (no `external_write`, `destructive` action, scope expansion, or unstated business rule), proceed directly with execution and verification without pausing to ask for human sign-off. If only part of a batch is blocked on authorization (`A4`), finish the unblocked independent subtasks first and batch the single focused question at the end. In `conservative` autonomy mode, pause after synthesis for high-impact or irreversible choices.
+**Continuing execution after deliberation (A2/A3):** When deliberation reaches an evidence-backed conclusion and the next step stays **within existing task authorization** (explicit human approval and verified exact scope for `external_write` or `destructive` actions; no scope expansion or unstated business rule), proceed directly with execution and verification without pausing to ask for human sign-off. If only part of a batch is blocked on authorization (`A4`), finish the unblocked independent subtasks first and batch the single focused question at the end. Respect `requires_user_confirmation` after synthesis. If required seats are missing, reroute with eligible models; never present a partial panel as consensus. Record the actual decision and outcome via `car autonomy record` when local logging is authorized.
 
 ## Output Contract
 

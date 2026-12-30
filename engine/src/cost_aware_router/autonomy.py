@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, Iterable, List, Optional
 
+from .deliberation import decide_deliberation_level
 from .models import AUTONOMY_LEVELS, AUTONOMY_MODES, DECISION_TYPES, RISK_LEVELS, SIDE_EFFECT_LEVELS, TaskSpec
 
 EVIDENCE_PRIORITY_NOTE = "P0(user/safety/auth) > P1(runtime/test) > P2(code/config) > P3(official docs) > P4(derivation) > P5(judgment) > P6(opinion)"
@@ -117,6 +118,8 @@ def classify_autonomy_decision(
     subtasks_disjoint: Optional[bool] = None,
     unblocked_subtasks_authorized: Optional[bool] = None,
     task_class: Optional[str] = None,
+    deliberation_level: Optional[str] = None,
+    deliberation_roles: Optional[List[str]] = None,
     frozen_guardrails: Optional[Dict[str, Any]] = None,
 ) -> AutonomyDecision:
     """Classify a decision point into A0-A4 aligned with D0-D3."""
@@ -138,10 +141,6 @@ def classify_autonomy_decision(
     unblocked_auth_opt = _parse_optional_strict_bool(
         unblocked_subtasks_authorized, "unblocked_subtasks_authorized"
     )
-    guard = frozen_guardrails or {}
-    high_impact_d1 = bool(guard.get("high_impact_triggers_d1_without_disagreement", True))
-    high_impact_irrev_d2 = bool(guard.get("high_impact_irreversible_triggers_d2", True))
-
     continue_parallel, parallel_status = _evaluate_parallel_work(
         independent_subtasks, disjoint_opt, unblocked_auth_opt
     )
@@ -228,212 +227,44 @@ def classify_autonomy_decision(
             authorization_status=auth_status,
         )
 
-    # Hard P0 gate 4: deterministic tool checks beat asking models or humans.
-    if det_sufficient and not user_delib:
-        return AutonomyDecision(
-            level="A0",
-            deliberation_level="D0",
-            decision_type=dtype,
-            autonomy_mode=mode,
-            requires_user_confirmation=False,
-            continue_non_blocked_work=continue_parallel,
-            should_skip_model_escalation=True,
-            recommended_roles=[],
-            reason="Deterministic tool or repo evidence settles the question; verify directly instead of asking.",
-            parallel_work_status=parallel_status,
-            authorization_status=auth_status,
-        )
-
-    if dtype == "factual_check" and not mat_unc and not disagree and not user_delib:
-        return AutonomyDecision(
-            level="A0",
-            deliberation_level="D0",
-            decision_type=dtype,
-            autonomy_mode=mode,
-            requires_user_confirmation=False,
-            continue_non_blocked_work=continue_parallel,
-            should_skip_model_escalation=True,
-            recommended_roles=[],
-            reason="Factual check should be settled with tools, docs, or runtime checks first.",
-            parallel_work_status=parallel_status,
-            authorization_status=auth_status,
-        )
-
-    # Convention-backed low-risk reversible decisions stay on the main agent (A1).
-    if (
-        has_conv
-        and dtype in ("technical_choice", "requirement_ambiguity", "business_rule")
-        and risk == "low"
-        and is_reversible
-        and not mat_unc
-        and not disagree
-        and not user_delib
-    ):
-        return AutonomyDecision(
-            level="A1",
-            deliberation_level="D0",
-            decision_type=dtype,
-            autonomy_mode=mode,
-            requires_user_confirmation=False,
-            continue_non_blocked_work=continue_parallel,
-            should_skip_model_escalation=True,
-            recommended_roles=[],
-            reason="Low-risk reversible choice matches existing project convention; proceed without interrupting the user.",
-            parallel_work_status=parallel_status,
-            authorization_status=auth_status,
-        )
-
-    # High-impact irreversible + uncertain (aligned with deliberation.py:decide_deliberation_level).
-    if risk == "high" and not is_reversible and (mat_unc or user_delib):
-        if task_class is not None:
-            is_d3 = task_class == "high_impact_decision" and disagree
+    if task_class is None:
+        if risk == "high" and not is_reversible and disagree and (mat_unc or user_delib):
+            task_class = "high_impact_decision"
         else:
-            is_d3 = disagree
-        if is_d3:
-            delib_level = "D3"
-            roles = ["reviewer", "critic"]
-        elif high_impact_irrev_d2:
-            delib_level = "D2"
-            roles = ["reviewer", "critic"]
-        else:
-            delib_level = "D1"
-            roles = ["reviewer"]
-        level = "A3" if delib_level in ("D2", "D3") else "A2"
-        needs_confirm = mode == "conservative"
-        return AutonomyDecision(
-            level=level,
-            deliberation_level=delib_level,
-            decision_type=dtype,
-            autonomy_mode=mode,
-            requires_user_confirmation=needs_confirm,
-            continue_non_blocked_work=continue_parallel,
-            should_skip_model_escalation=False,
-            recommended_roles=roles,
-            reason=(
-                "High-impact irreversible decision requires independent deliberation "
-                f"({delib_level}); "
-                + (
-                    "conservative mode pauses for user sign-off after synthesis."
-                    if needs_confirm
-                    else "proceed autonomously within existing verified authorization once evidence converges."
-                )
-            ),
-            prompt_template=NEUTRAL_FRAMING_PROMPT,
-            parallel_work_status=parallel_status,
-            authorization_status=auth_status,
-        )
-
-    # Architecture trade-offs, conflict_resolution, or active disagreement -> A3 (D2) or A2 (D1 on low risk).
-    if (
-        dtype == "architecture_tradeoff"
-        or disagree
-        or task_class in ("arch_decision", "conflict_resolution")
-    ):
-        roles = ["reviewer", "critic"] if risk != "low" else ["reviewer"]
-        delib_level = "D2" if len(roles) >= 2 else "D1"
-        if task_class == "conflict_resolution" and not det_sufficient:
-            roles = ["reviewer", "verifier"]
-            delib_level = "D2"
-        level = "A3" if delib_level in ("D2", "D3") else "A2"
-        needs_confirm = mode == "conservative" and (
-            risk == "high" or not is_reversible or dtype == "architecture_tradeoff" or task_class == "arch_decision"
-        )
-        return AutonomyDecision(
-            level=level,
-            deliberation_level=delib_level,
-            decision_type=dtype,
-            autonomy_mode=mode,
-            requires_user_confirmation=needs_confirm,
-            continue_non_blocked_work=continue_parallel,
-            should_skip_model_escalation=False,
-            recommended_roles=roles,
-            reason=(
-                "High-impact trade-off or active disagreement requires independent multi-model deliberation "
-                f"({delib_level}); "
-                + (
-                    "conservative mode pauses for user sign-off after synthesis."
-                    if needs_confirm
-                    else "proceed autonomously within existing verified authorization once evidence converges."
-                )
-            ),
-            prompt_template=NEUTRAL_FRAMING_PROMPT,
-            parallel_work_status=parallel_status,
-            authorization_status=auth_status,
-        )
-
-    # Low-risk reversible without uncertainty or disagreement -> A1.
-    if risk == "low" and is_reversible and not mat_unc and not disagree and not user_delib:
-        return AutonomyDecision(
-            level="A1",
-            deliberation_level="D0",
-            decision_type=dtype,
-            autonomy_mode=mode,
-            requires_user_confirmation=False,
-            continue_non_blocked_work=continue_parallel,
-            should_skip_model_escalation=True,
-            recommended_roles=[],
-            reason="Low-risk reversible technical decision with clear context; main agent decides directly.",
-            parallel_work_status=parallel_status,
-            authorization_status=auth_status,
-        )
-
-    # High-impact reversible, irreversible, material uncertainty, or explicit deliberation -> A2 (D1).
-    if (risk == "high" and high_impact_d1) or (not is_reversible and mat_unc) or (not is_reversible and user_delib) or (mat_unc and not det_sufficient) or user_delib or not is_reversible:
-        needs_confirm = (
-            (mode == "conservative" and (risk == "high" or not is_reversible))
-            or (mode == "balanced" and risk == "high" and not is_reversible)
-        )
-        return AutonomyDecision(
-            level="A2",
-            deliberation_level="D1",
-            decision_type=dtype,
-            autonomy_mode=mode,
-            requires_user_confirmation=needs_confirm,
-            continue_non_blocked_work=continue_parallel,
-            should_skip_model_escalation=False,
-            recommended_roles=["reviewer"],
-            reason=(
-                "Non-trivial uncertainty or risk warrants one independent high-capability review (D1); "
-                + (
-                    "request user sign-off after review under current autonomy_mode."
-                    if needs_confirm
-                    else "continue executing within existing verified authorization if evidence is sufficient."
-                )
-            ),
-            prompt_template=NEUTRAL_FRAMING_PROMPT,
-            parallel_work_status=parallel_status,
-            authorization_status=auth_status,
-        )
-
-    # Default: medium-risk reversible technical choice without material uncertainty.
-    if mode == "conservative":
-        return AutonomyDecision(
-            level="A2",
-            deliberation_level="D1",
-            decision_type=dtype,
-            autonomy_mode=mode,
-            requires_user_confirmation=False,
-            continue_non_blocked_work=continue_parallel,
-            should_skip_model_escalation=False,
-            recommended_roles=["reviewer"],
-            reason="Conservative mode requests one independent review (D1) on medium-risk technical choices.",
-            prompt_template=NEUTRAL_FRAMING_PROMPT,
-            parallel_work_status=parallel_status,
-            authorization_status=auth_status,
-        )
-
+            task_class = "arch_decision" if dtype == "architecture_tradeoff" else "standard_bugfix"
+    task = TaskSpec(
+        task_id="autonomy", task_class=task_class, risk_level=risk, reversible=is_reversible,
+        material_uncertainty=mat_unc, existing_disagreement=disagree,
+        user_requested_deliberation=user_delib, deterministic_check_sufficient=det_sufficient,
+        metadata={"decision_type": dtype},
+    )
+    plan = decide_deliberation_level(task, {"autonomy_mode": mode}, frozen_guardrails)
+    level = plan.level
+    roles = plan.roles
+    if deliberation_level is not None:
+        level = _validate_enum(deliberation_level, ("D0", "D1", "D2", "D3"), "deliberation_level")
+        if level != plan.level:
+            roles = {"D0": [], "D1": ["reviewer"]}.get(level, ["reviewer", "critic"])
+        if deliberation_roles is not None:
+            roles = list(deliberation_roles)
+        if len(roles) != {"D0": 0, "D1": 1, "D2": 2, "D3": 2}[level]:
+            raise ValueError("deliberation roles do not match level")
+    factual = det_sufficient or dtype == "factual_check"
+    needs_confirm = level != "D0" and (
+        (mode == "conservative" and (risk == "high" or not is_reversible or dtype == "architecture_tradeoff"))
+        or (mode == "balanced" and level == "D1" and risk == "high" and not is_reversible)
+    )
+    reason = plan.reason if level == plan.level else "Explicit deliberation plan."
+    if level != "D0":
+        reason += f" {level}: " + ("request user sign-off after review." if needs_confirm else
+                                  "continue within existing authorization once evidence converges.")
     return AutonomyDecision(
-        level="A1",
-        deliberation_level="D0",
-        decision_type=dtype,
-        autonomy_mode=mode,
-        requires_user_confirmation=False,
-        continue_non_blocked_work=continue_parallel,
-        should_skip_model_escalation=True,
-        recommended_roles=[],
-        reason="Medium-risk reversible technical choice without material uncertainty; main agent decides autonomously.",
-        parallel_work_status=parallel_status,
-        authorization_status=auth_status,
+        level={"D0": "A0" if factual else "A1", "D1": "A2", "D2": "A3", "D3": "A3"}[level],
+        deliberation_level=level, decision_type=dtype, autonomy_mode=mode,
+        requires_user_confirmation=needs_confirm, continue_non_blocked_work=continue_parallel,
+        should_skip_model_escalation=level == "D0", recommended_roles=roles, reason=reason,
+        prompt_template=NEUTRAL_FRAMING_PROMPT if roles else "",
+        parallel_work_status=parallel_status, authorization_status=auth_status,
     )
 
 
@@ -445,77 +276,33 @@ def decide_autonomy_for_task(
     deliberation_roles: Optional[List[str]] = None,
     frozen_guardrails: Optional[Dict[str, Any]] = None,
 ) -> AutonomyDecision:
-    """Derive a concise A0-A4 summary for a routed TaskSpec."""
-    cfg = tunable or {}
-    meta = task.metadata if isinstance(task.metadata, dict) else {}
-    mode = _normalize_mode(cfg.get("autonomy_mode"))
-    if task.side_effect_level in ("external_write", "destructive"):
-        dtype = "authorization"
-    elif task.task_class in ("arch_decision", "high_impact_decision"):
+    meta = task.metadata
+    if "decision_type" in meta:
+        dtype = meta["decision_type"]
+    elif task.task_class == "arch_decision":
         dtype = "architecture_tradeoff"
     elif task.task_class == "simple_qa" or task.deterministic_check_sufficient:
         dtype = "factual_check"
     else:
         dtype = "technical_choice"
-
-    requires_auth = (
-        task.side_effect_level in ("external_write", "destructive")
-        or _parse_strict_bool(meta.get("requires_authorization"), "metadata.requires_authorization", False)
-    )
-    has_auth = _parse_strict_bool(meta.get("has_authorization"), "metadata.has_authorization", False)
-    scope_verified = _parse_strict_bool(
-        meta.get("authorization_scope_verified"), "metadata.authorization_scope_verified", False
-    )
-
-    decision = classify_autonomy_decision(
-        decision_type=dtype,
-        risk_level=task.risk_level,
-        reversible=task.reversible,
-        side_effect_level=task.side_effect_level,
-        requires_authorization=requires_auth,
-        has_authorization=has_auth,
-        authorization_scope_verified=scope_verified,
+    return classify_autonomy_decision(
+        decision_type=dtype, task_class=task.task_class, risk_level=task.risk_level,
+        reversible=task.reversible, side_effect_level=task.side_effect_level,
+        requires_authorization=meta.get("requires_authorization", False),
+        has_authorization=meta.get("has_authorization", False),
+        authorization_scope_verified=meta.get("authorization_scope_verified", False),
         deterministic_check_sufficient=task.deterministic_check_sufficient,
-        has_project_convention=_parse_strict_bool(meta.get("has_project_convention"), "metadata.has_project_convention", False),
-        has_business_doc_evidence=_parse_strict_bool(meta.get("has_business_doc_evidence"), "metadata.has_business_doc_evidence", False),
-        material_uncertainty=task.material_uncertainty,
-        existing_disagreement=task.existing_disagreement,
+        has_project_convention=meta.get("has_project_convention", False),
+        has_business_doc_evidence=meta.get("has_business_doc_evidence", False),
+        material_uncertainty=task.material_uncertainty, existing_disagreement=task.existing_disagreement,
         user_requested_deliberation=task.user_requested_deliberation,
-        autonomy_mode=mode,
-        independent_subtasks=task.independent_subtasks,
-        subtasks_disjoint=_parse_optional_strict_bool(meta.get("subtasks_disjoint"), "metadata.subtasks_disjoint"),
-        unblocked_subtasks_authorized=_parse_optional_strict_bool(
-            meta.get("unblocked_subtasks_authorized"), "metadata.unblocked_subtasks_authorized"
-        ),
-        task_class=task.task_class,
-        frozen_guardrails=frozen_guardrails,
+        autonomy_mode=(tunable or {}).get("autonomy_mode"), independent_subtasks=task.independent_subtasks,
+        subtasks_disjoint=False if task.non_overlapping_writes is False else meta.get(
+            "subtasks_disjoint", task.non_overlapping_writes),
+        unblocked_subtasks_authorized=meta.get("unblocked_subtasks_authorized"),
+        frozen_guardrails=frozen_guardrails, deliberation_level=deliberation_level,
+        deliberation_roles=deliberation_roles,
     )
-    if deliberation_level and decision.level != "A4" and deliberation_level != "D0":
-        old_level = decision.level
-        old_delib = decision.deliberation_level
-        decision.deliberation_level = deliberation_level
-        if deliberation_level in ("D2", "D3"):
-            decision.level = "A3"
-            decision.should_skip_model_escalation = False
-            decision.recommended_roles = (
-                list(deliberation_roles)
-                if deliberation_roles
-                else (["reviewer", "verifier"] if task.task_class == "conflict_resolution" else ["reviewer", "critic"])
-            )
-            if not decision.prompt_template:
-                decision.prompt_template = NEUTRAL_FRAMING_PROMPT
-        elif deliberation_level == "D1":
-            decision.level = "A2"
-            decision.should_skip_model_escalation = False
-            decision.recommended_roles = list(deliberation_roles) if deliberation_roles else ["reviewer"]
-            if not decision.prompt_template:
-                decision.prompt_template = NEUTRAL_FRAMING_PROMPT
-        if decision.level != old_level or decision.deliberation_level != old_delib:
-            decision.reason = (
-                f"{decision.reason} [Aligned with routed deliberation_level={decision.deliberation_level}, "
-                f"roles={decision.recommended_roles}]"
-            )
-    return decision
 
 
 def build_autonomy_stats(

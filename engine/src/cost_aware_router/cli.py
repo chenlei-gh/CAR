@@ -1260,12 +1260,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     risk_level=str(payload.get("risk_level", "medium")),
                     reversible=reversible,
                     side_effect_level=side_effect_level,
-                    material_uncertainty=mat_unc or decision.level in ("A2", "A3"),
+                    material_uncertainty=mat_unc,
                     existing_disagreement=disagree,
-                    deterministic_check_sufficient=False,
+                    deterministic_check_sufficient=det_sufficient,
                     user_requested_deliberation=user_delib,
                     independent_subtasks=int(payload.get("independent_subtasks", 1) or 1),
                     metadata={
+                        "decision_type": decision.decision_type,
                         "requires_authorization": req_auth,
                         "has_authorization": has_auth,
                         "authorization_scope_verified": scope_verified,
@@ -1275,32 +1276,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "unblocked_subtasks_authorized": unblocked_auth,
                     },
                 )
-                routed = route_task(synth_task, policy, available_models=avail)
-                raw_assignments = routed.decision_snapshot.get("role_assignments")
-                if isinstance(raw_assignments, list):
-                    suggested_pairs = [
-                        (pair[0], pair[1]) for pair in raw_assignments if len(pair) == 2 and pair[1] is not None
-                    ]
-                    unassigned_roles = [
-                        pair[0] for pair in raw_assignments if len(pair) == 2 and pair[1] is None
-                    ]
-                elif len(routed.roles) == len(routed.selected_models):
-                    suggested_pairs = list(zip(routed.roles, routed.selected_models))
-                    unassigned_roles = []
-                else:
-                    suggested_pairs = []
-                    unassigned_roles = list(routed.roles)
-                warnings = list(routed.warnings)
-                if list(routed.roles) != list(decision.recommended_roles):
-                    warnings.append(
-                        f"Routed roles {routed.roles} differ from autonomy recommended_roles "
-                        f"{decision.recommended_roles} (synth task_class={synth_task_class}, "
-                        f"routed deliberation_level={routed.deliberation_level})."
-                    )
-                out["suggested_models"] = suggested_pairs
-                if unassigned_roles:
-                    out["unassigned_roles"] = unassigned_roles
-                out["routing_warnings"] = warnings
+                route_policy = {**policy, "tunable": {**cfg, "autonomy_mode": decision.autonomy_mode}}
+                routed = route_task(synth_task, route_policy, available_models=avail)
+                assignments = routed.decision_snapshot["role_assignments"]
+                pairs = [(role, model) for role, model in assignments if model and role in decision.recommended_roles]
+                missing = [role for role in decision.recommended_roles if role not in {r for r, _ in pairs}]
+                out["execution_allowed"] = routed.execution_allowed and not missing and (
+                    routed.deliberation_level == decision.deliberation_level
+                )
+                out["suggested_models"] = pairs if out["execution_allowed"] else []
+                if not out["execution_allowed"]:
+                    out["proposed_models"] = pairs
+                    out["blocking_reason"] = routed.reason
+                if missing:
+                    out["unassigned_roles"] = missing
+                out["routing_warnings"] = routed.warnings
             return _emit(out)
 
         if args.command == "sampling" and args.sampling_cmd == "health":
