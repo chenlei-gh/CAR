@@ -1189,63 +1189,118 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not isinstance(payload, dict):
                 raise TaskInputError("autonomy decide input must be a JSON object")
             cfg = policy.get("tunable") or {}
+            guardrails = policy.get("frozen_guardrails") or {}
+            has_auth = _parse_bool(payload.get("has_authorization", False), "has_authorization")
+            scope_verified = _parse_bool(
+                payload.get("authorization_scope_verified", False), "authorization_scope_verified"
+            )
+            has_conv = _parse_bool(
+                payload.get("has_project_convention", False), "has_project_convention"
+            )
+            has_biz_doc = _parse_bool(
+                payload.get("has_business_doc_evidence", False), "has_business_doc_evidence"
+            )
+            reversible = _parse_bool(payload.get("reversible", True), "reversible")
+            side_effect_level = str(payload.get("side_effect_level", "read_only"))
+            req_auth = _parse_bool(payload.get("requires_authorization", False), "requires_authorization")
+            det_sufficient = _parse_bool(
+                payload.get("deterministic_check_sufficient", False), "deterministic_check_sufficient"
+            )
+            mat_unc = _parse_bool(payload.get("material_uncertainty", False), "material_uncertainty")
+            disagree = _parse_bool(payload.get("existing_disagreement", False), "existing_disagreement")
+            user_delib = _parse_bool(
+                payload.get("user_requested_deliberation", False), "user_requested_deliberation"
+            )
+            disjoint = _parse_optional_bool(payload.get("subtasks_disjoint"), "subtasks_disjoint")
+            unblocked_auth = _parse_optional_bool(
+                payload.get("unblocked_subtasks_authorized"), "unblocked_subtasks_authorized"
+            )
+            raw_task_class = payload.get("task_class")
+            task_class_opt = str(raw_task_class) if raw_task_class is not None else None
+            if task_class_opt is not None and task_class_opt not in TASK_CLASSES:
+                raise TaskInputError(f"invalid task_class: {task_class_opt!r}; allowed: {', '.join(TASK_CLASSES)}")
             decision = classify_autonomy_decision(
                 decision_type=str(payload.get("decision_type", "technical_choice")),
                 risk_level=str(payload.get("risk_level", "medium")),
-                reversible=_parse_bool(payload.get("reversible", True), "reversible"),
-                side_effect_level=str(payload.get("side_effect_level", "read_only")),
-                requires_authorization=_parse_bool(payload.get("requires_authorization", False), "requires_authorization"),
-                has_authorization=_parse_bool(payload.get("has_authorization", True), "has_authorization"),
-                deterministic_check_sufficient=_parse_bool(
-                    payload.get("deterministic_check_sufficient", False), "deterministic_check_sufficient"
-                ),
-                has_project_convention=_parse_bool(
-                    payload.get("has_project_convention", False), "has_project_convention"
-                ),
-                has_business_doc_evidence=_parse_bool(
-                    payload.get("has_business_doc_evidence", False), "has_business_doc_evidence"
-                ),
-                material_uncertainty=_parse_bool(payload.get("material_uncertainty", False), "material_uncertainty"),
-                existing_disagreement=_parse_bool(
-                    payload.get("existing_disagreement", False), "existing_disagreement"
-                ),
-                user_requested_deliberation=_parse_bool(
-                    payload.get("user_requested_deliberation", False), "user_requested_deliberation"
-                ),
+                reversible=reversible,
+                side_effect_level=side_effect_level,
+                requires_authorization=req_auth,
+                has_authorization=has_auth,
+                authorization_scope_verified=scope_verified,
+                deterministic_check_sufficient=det_sufficient,
+                has_project_convention=has_conv,
+                has_business_doc_evidence=has_biz_doc,
+                material_uncertainty=mat_unc,
+                existing_disagreement=disagree,
+                user_requested_deliberation=user_delib,
                 autonomy_mode=payload.get("autonomy_mode") or cfg.get("autonomy_mode", "balanced"),
                 independent_subtasks=int(payload.get("independent_subtasks", 1) or 1),
+                subtasks_disjoint=disjoint,
+                unblocked_subtasks_authorized=unblocked_auth,
+                task_class=task_class_opt,
+                frozen_guardrails=guardrails,
             )
             out: Dict[str, Any] = decision.to_dict()
             out["policy_version"] = str(policy.get("version", "v1"))
             avail = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else []
             if decision.recommended_roles and avail:
-                task_class = (
-                    "arch_decision"
-                    if decision.decision_type == "architecture_tradeoff"
-                    else "conflict_resolution"
-                    if payload.get("existing_disagreement")
-                    else "high_impact_decision"
-                    if decision.level == "A3"
-                    else "standard_bugfix"
-                )
+                if task_class_opt is not None:
+                    synth_task_class = task_class_opt
+                elif decision.recommended_roles == ["reviewer", "verifier"]:
+                    synth_task_class = "conflict_resolution"
+                elif decision.deliberation_level == "D3":
+                    synth_task_class = "high_impact_decision"
+                elif decision.decision_type == "architecture_tradeoff" or decision.level == "A3":
+                    synth_task_class = "arch_decision"
+                else:
+                    synth_task_class = "standard_bugfix"
                 synth_task = TaskSpec(
                     task_id=str(payload.get("task_id") or f"auto-{uuid.uuid4().hex[:8]}"),
-                    task_class=task_class,
+                    task_class=synth_task_class,
                     risk_level=str(payload.get("risk_level", "medium")),
-                    reversible=_parse_bool(payload.get("reversible", True), "reversible"),
-                    side_effect_level="read_only",
-                    material_uncertainty=decision.level in ("A2", "A3"),
-                    existing_disagreement=_parse_bool(
-                        payload.get("existing_disagreement", False), "existing_disagreement"
-                    ),
+                    reversible=reversible,
+                    side_effect_level=side_effect_level,
+                    material_uncertainty=mat_unc or decision.level in ("A2", "A3"),
+                    existing_disagreement=disagree,
                     deterministic_check_sufficient=False,
-                    user_requested_deliberation=_parse_bool(
-                        payload.get("user_requested_deliberation", False), "user_requested_deliberation"
-                    ),
+                    user_requested_deliberation=user_delib,
+                    independent_subtasks=int(payload.get("independent_subtasks", 1) or 1),
+                    metadata={
+                        "requires_authorization": req_auth,
+                        "has_authorization": has_auth,
+                        "authorization_scope_verified": scope_verified,
+                        "has_project_convention": has_conv,
+                        "has_business_doc_evidence": has_biz_doc,
+                        "subtasks_disjoint": disjoint,
+                        "unblocked_subtasks_authorized": unblocked_auth,
+                    },
                 )
                 routed = route_task(synth_task, policy, available_models=avail)
-                out["suggested_models"] = list(zip(routed.roles, routed.selected_models))
-                out["routing_warnings"] = routed.warnings
+                raw_assignments = routed.decision_snapshot.get("role_assignments")
+                if isinstance(raw_assignments, list):
+                    suggested_pairs = [
+                        (pair[0], pair[1]) for pair in raw_assignments if len(pair) == 2 and pair[1] is not None
+                    ]
+                    unassigned_roles = [
+                        pair[0] for pair in raw_assignments if len(pair) == 2 and pair[1] is None
+                    ]
+                elif len(routed.roles) == len(routed.selected_models):
+                    suggested_pairs = list(zip(routed.roles, routed.selected_models))
+                    unassigned_roles = []
+                else:
+                    suggested_pairs = []
+                    unassigned_roles = list(routed.roles)
+                warnings = list(routed.warnings)
+                if list(routed.roles) != list(decision.recommended_roles):
+                    warnings.append(
+                        f"Routed roles {routed.roles} differ from autonomy recommended_roles "
+                        f"{decision.recommended_roles} (synth task_class={synth_task_class}, "
+                        f"routed deliberation_level={routed.deliberation_level})."
+                    )
+                out["suggested_models"] = suggested_pairs
+                if unassigned_roles:
+                    out["unassigned_roles"] = unassigned_roles
+                out["routing_warnings"] = warnings
             return _emit(out)
 
         if args.command == "sampling" and args.sampling_cmd == "health":
@@ -2098,7 +2153,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.command == "autonomy" and args.autonomy_cmd == "record":
                 payload = _load_json_arg(args.input)
                 try:
-                    recorded = ledger.record_autonomy_decision(payload)
+                    recorded = ledger.record_autonomy_decision(
+                        payload,
+                        default_autonomy_mode=(policy.get("tunable") or {}).get("autonomy_mode"),
+                    )
                 except ValueError as exc:
                     return _emit({"error": "ValueError", "message": str(exc)}, 2)
                 return _emit(recorded)

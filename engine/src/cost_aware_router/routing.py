@@ -98,7 +98,9 @@ def route_task(
             "available_models": list(available_models or []),
             "policy_version": policy_version,
             "capability_profiles": {},
-            "autonomy": decide_autonomy_for_task(task, tunable, deliberation_level="D0").to_dict(),
+            "autonomy": decide_autonomy_for_task(
+                task, tunable, deliberation_level="D0", frozen_guardrails=guardrails
+            ).to_dict(),
         }
         return RoutingDecision(
             task_id=task.task_id,
@@ -202,6 +204,7 @@ def route_task(
     candidates = list(available_models or [])
     excluded: Dict[str, str] = {}
     selected: List[str] = []
+    slot_models: List[Optional[str]] = [None] * len(roles)
     probs: Dict[str, float] = {}
     is_exploration = False
     profiles: Dict[str, Dict[str, Any]] = {}
@@ -227,7 +230,7 @@ def route_task(
         if use_profiles:
             profiles = observed
 
-        selected, excluded, probs, is_exploration, model_warnings = _select_models_for_roles(
+        selected, slot_models, excluded, probs, is_exploration, model_warnings = _select_models_with_slots(
             roles=roles,
             candidates=candidates,
             profiles=profiles,
@@ -253,6 +256,7 @@ def route_task(
             if active:
                 scheduler_blocked = len(proposed) != len(roles) or not all(proposed)
                 selected = [] if scheduler_blocked else list(proposed)
+                slot_models = list(proposed) if len(proposed) == len(roles) else [None] * len(roles)
                 excluded = plan["excluded"]
                 is_exploration = plan["is_exploration"]
                 probs = {}  # Joint assignment has no measured marginal propensities.
@@ -403,12 +407,19 @@ def route_task(
         execution_path = "blocked"
         requires_auth = True
         selected = []
+        slot_models = [None] * len(roles)
         reason = f"Blocked by strict budget preflight: {budget_plan.get('strict_preflight_reason')}"
 
     if (scheduler_blocked or (roles and candidates and not selected)) and execution_allowed:
         execution_allowed = False
         execution_path = "blocked"
         reason = "No complete eligible assignment; do not dispatch a partial plan."
+    if roles and selected and any(m is None for m in slot_models):
+        missing_roles = [r for r, m in zip(roles, slot_models) if m is None]
+        warnings.append(
+            f"Incomplete role assignment: unassigned role slot(s) {', '.join(missing_roles)}; "
+            "do not zip roles with selected_models positionally."
+        )
     if system_mode == "observe":
         warnings.append("system_mode=observe: recommendation logged for observation only.")
 
@@ -417,7 +428,14 @@ def route_task(
         "available_models": list(candidates),
         "policy_version": policy_version,
         "capability_profiles": observed if run_scheduler else profiles,
-        "autonomy": decide_autonomy_for_task(task, tunable, deliberation_level=delib.level).to_dict(),
+        "role_assignments": [[r, m] for r, m in zip(roles, slot_models)],
+        "autonomy": decide_autonomy_for_task(
+            task,
+            tunable,
+            deliberation_level=delib.level,
+            deliberation_roles=list(delib.roles),
+            frozen_guardrails=guardrails,
+        ).to_dict(),
     }
 
     return RoutingDecision(
@@ -894,6 +912,27 @@ def _select_models_for_roles(
     rng_seed: Optional[int],
     deliberation_level: str = "D0",
 ) -> Tuple[List[str], Dict[str, str], Dict[str, float], bool, List[str]]:
+    selected, _slots, excluded, probs, is_exploration, warnings = _select_models_with_slots(
+        roles=roles,
+        candidates=candidates,
+        profiles=profiles,
+        task=task,
+        policy=policy,
+        rng_seed=rng_seed,
+        deliberation_level=deliberation_level,
+    )
+    return selected, excluded, probs, is_exploration, warnings
+
+
+def _select_models_with_slots(
+    roles: List[str],
+    candidates: List[str],
+    profiles: Dict[str, Dict[str, Any]],
+    task: TaskSpec,
+    policy: Dict[str, Any],
+    rng_seed: Optional[int],
+    deliberation_level: str = "D0",
+) -> Tuple[List[str], List[Optional[str]], Dict[str, str], Dict[str, float], bool, List[str]]:
     tunable = policy.get("tunable", {})
     guardrails = policy.get("frozen_guardrails", {})
     system_mode = policy.get("system_mode", "observe")
@@ -1107,6 +1146,7 @@ def _select_models_for_roles(
     exploration_probs: Dict[str, float] = {}
 
     selected: List[str] = []
+    slot_models: List[Optional[str]] = [None] * len(roles)
     used_families = set()
     used_models = set()
     downgraded_core_notes: List[str] = []
@@ -1143,6 +1183,7 @@ def _select_models_for_roles(
             continue
         model_id, tier_name, cal_status = chosen
         selected.append(model_id)
+        slot_models[idx] = model_id
         used_models.add(model_id)
         used_families.add(infer_model_family(model_id))
         if cal_status == "uncalibrated":
@@ -1190,4 +1231,4 @@ def _select_models_for_roles(
     # Emit honest selection_probabilities: {} for deterministic picks (no fabricated proxies).
     probs: Dict[str, float] = exploration_probs if is_exploration else {}
 
-    return selected, excluded, probs, is_exploration, warnings
+    return selected, slot_models, excluded, probs, is_exploration, warnings

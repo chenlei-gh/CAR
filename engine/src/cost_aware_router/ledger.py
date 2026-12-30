@@ -3909,14 +3909,24 @@ class Ledger:
             is not None
         )
 
-    def record_autonomy_decision(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def record_autonomy_decision(
+        self,
+        payload: Dict[str, Any],
+        *,
+        default_autonomy_mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Persist a privacy-safe autonomous decision event (no raw code or secrets)."""
+        from .autonomy import _parse_strict_bool
+
         if not isinstance(payload, dict):
             raise ValueError("autonomy decision payload must be a JSON object")
         decision_id = str(payload.get("decision_id") or secrets.token_hex(16)).strip()
         if not decision_id:
             raise ValueError("decision_id must be a non-empty string")
+        assert_no_secret(decision_id, "autonomy.decision_id")
         task_id = str(payload["task_id"]).strip() if payload.get("task_id") is not None else None
+        if task_id:
+            assert_no_secret(task_id, "autonomy.task_id")
         decision_type = str(payload.get("decision_type") or "")
         if decision_type not in DECISION_TYPES:
             raise ValueError(f"invalid decision_type: {decision_type!r}; allowed: {', '.join(DECISION_TYPES)}")
@@ -3926,7 +3936,13 @@ class Ledger:
         deliberation_level = str(payload.get("deliberation_level") or "D0")
         if deliberation_level not in DELIBERATION_LEVELS:
             raise ValueError(f"invalid deliberation_level: {deliberation_level!r}; allowed: {', '.join(DELIBERATION_LEVELS)}")
-        autonomy_mode = str(payload.get("autonomy_mode") or "balanced")
+        fallback_mode = (
+            default_autonomy_mode
+            if isinstance(default_autonomy_mode, str) and default_autonomy_mode in AUTONOMY_MODES
+            else "balanced"
+        )
+        raw_mode = payload.get("autonomy_mode")
+        autonomy_mode = str(raw_mode).strip() if raw_mode is not None and str(raw_mode).strip() else fallback_mode
         if autonomy_mode not in AUTONOMY_MODES:
             raise ValueError(f"invalid autonomy_mode: {autonomy_mode!r}; allowed: {', '.join(AUTONOMY_MODES)}")
         risk_level = str(payload.get("risk_level") or "medium")
@@ -3941,9 +3957,17 @@ class Ledger:
         outcome = str(payload.get("outcome") or "unverified")
         if outcome not in OUTCOME_STATUSES:
             raise ValueError(f"invalid outcome: {outcome!r}; allowed: {', '.join(OUTCOME_STATUSES)}")
-        reversible = int(bool(payload.get("reversible", True)))
-        user_interruption = int(bool(payload.get("user_interruption", autonomy_level == "A4")))
-        requires_authorization = int(bool(payload.get("requires_authorization", False)))
+        reversible = int(_parse_strict_bool(payload.get("reversible"), "reversible", default=True))
+        user_interruption = int(
+            _parse_strict_bool(
+                payload.get("user_interruption"),
+                "user_interruption",
+                default=(autonomy_level == "A4"),
+            )
+        )
+        requires_authorization = int(
+            _parse_strict_bool(payload.get("requires_authorization"), "requires_authorization", default=False)
+        )
         raw_override = payload.get("user_override")
         if raw_override is None:
             user_override: Optional[int] = None
@@ -3951,11 +3975,15 @@ class Ledger:
             user_override = int(raw_override)
         else:
             raise ValueError("user_override must be a boolean or null")
-        unauthorized_action = int(bool(payload.get("unauthorized_action", False)))
+        unauthorized_action = int(
+            _parse_strict_bool(payload.get("unauthorized_action"), "unauthorized_action", default=False)
+        )
         raw_models = payload.get("model_ids") or []
         if not isinstance(raw_models, list) or not all(isinstance(m, str) for m in raw_models):
             raise ValueError("model_ids must be a list of strings")
         model_ids = [m.strip() for m in raw_models if m.strip()]
+        for idx, mid in enumerate(model_ids):
+            assert_no_secret(mid, f"autonomy.model_ids[{idx}]")
         raw_notes = str(payload.get("notes") or "")
         assert_no_secret(raw_notes, "autonomy.notes")
         notes = raw_notes.strip()[:500]
@@ -4066,12 +4094,22 @@ class Ledger:
             out.append(item)
         return out
 
-    def summarize_autonomy_decisions(self) -> Dict[str, Any]:
+    def summarize_autonomy_decisions(self, *, limit: int = 10000) -> Dict[str, Any]:
         """Compute summary metrics over recorded autonomous decisions."""
         from .autonomy import build_autonomy_stats
 
-        rows = self.list_autonomy_decisions(limit=10000)
-        return build_autonomy_stats(rows)
+        eff_limit = max(1, int(limit))
+        if not self._autonomy_decisions_table_exists():
+            return build_autonomy_stats([], window_limit=eff_limit, truncated=False, total_available=0)
+        total_row = self._conn.execute("SELECT COUNT(*) FROM autonomy_decisions").fetchone()
+        total_available = int(total_row[0]) if total_row else 0
+        rows = self.list_autonomy_decisions(limit=eff_limit)
+        return build_autonomy_stats(
+            rows,
+            window_limit=eff_limit,
+            truncated=(total_available > len(rows)),
+            total_available=total_available,
+        )
 
 
 def compute_experiment_run_status(
