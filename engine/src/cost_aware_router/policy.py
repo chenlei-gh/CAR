@@ -11,7 +11,15 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .models import AGENT_ROLES, BUDGET_MODES, EXECUTION_MODES, SYSTEM_MODES, TASK_CLASSES, utc_now_iso
+from .models import (
+    AGENT_ROLES,
+    AUTONOMY_MODES,
+    BUDGET_MODES,
+    EXECUTION_MODES,
+    SYSTEM_MODES,
+    TASK_CLASSES,
+    utc_now_iso,
+)
 
 DEFAULT_POLICY_PATH = Path(__file__).resolve().parents[2] / "policies" / "default.json"
 
@@ -61,6 +69,7 @@ OPTIONAL_TUNABLE_KEYS = (
     "max_parallel_workers_per_task",
     "model_tiers",
     "role_denylist",
+    "autonomy_mode",
 )
 
 
@@ -302,6 +311,13 @@ def validate_policy(policy: Dict[str, Any]) -> List[str]:
 
     if "role_denylist" in tunable:
         errors.extend(validate_role_denylist(tunable["role_denylist"]))
+
+    if "autonomy_mode" in tunable:
+        mode = tunable.get("autonomy_mode")
+        if not isinstance(mode, str) or mode not in AUTONOMY_MODES:
+            errors.append(
+                f"invalid tunable.autonomy_mode: {mode!r}; allowed: {', '.join(AUTONOMY_MODES)}"
+            )
 
     return errors
 

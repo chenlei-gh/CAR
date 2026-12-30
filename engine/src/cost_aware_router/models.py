@@ -34,6 +34,24 @@ SYSTEM_MODES = ("observe", "assist", "adaptive")
 BUDGET_MODES = ("strict", "controlled", "observe")
 EXECUTION_PATHS = ("L0", "L1", "L2", "L3", "L4", "blocked")
 DELIBERATION_LEVELS = ("D0", "D1", "D2", "D3")
+AUTONOMY_LEVELS = ("A0", "A1", "A2", "A3", "A4")
+AUTONOMY_MODES = ("conservative", "balanced", "autonomous")
+DECISION_TYPES = (
+    "factual_check",
+    "technical_choice",
+    "architecture_tradeoff",
+    "requirement_ambiguity",
+    "business_rule",
+    "authorization",
+    "destructive_action",
+)
+DECISION_SOURCES = (
+    "tool_verification",
+    "main_agent",
+    "independent_review",
+    "multi_model_deliberation",
+    "human_confirmation",
+)
 EXPERIMENT_GROUPS = ("A", "B", "C", "D", "E", "F")
 SIDE_EFFECT_LEVELS = ("read_only", "reversible_write", "external_write", "destructive")
 OUTCOME_STATUSES = ("pass", "partial", "fail", "unverified")

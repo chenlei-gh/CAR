@@ -20,6 +20,7 @@ import hashlib
 import random
 from typing import Any, Dict, List, Optional, Tuple
 
+from .autonomy import decide_autonomy_for_task
 from .budget import evaluate_call_budget
 from .capabilities import (
     build_capability_profiles,
@@ -97,6 +98,7 @@ def route_task(
             "available_models": list(available_models or []),
             "policy_version": policy_version,
             "capability_profiles": {},
+            "autonomy": decide_autonomy_for_task(task, tunable, deliberation_level="D0").to_dict(),
         }
         return RoutingDecision(
             task_id=task.task_id,
@@ -415,6 +417,7 @@ def route_task(
         "available_models": list(candidates),
         "policy_version": policy_version,
         "capability_profiles": observed if run_scheduler else profiles,
+        "autonomy": decide_autonomy_for_task(task, tunable, deliberation_level=delib.level).to_dict(),
     }
 
     return RoutingDecision(

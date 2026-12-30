@@ -31,8 +31,13 @@ from .budget import (
 )
 from .models import (
     AGENT_ROLES,
+    AUTONOMY_LEVELS,
+    AUTONOMY_MODES,
     BUDGET_MODES,
     CONTRIBUTION_TYPES,
+    DECISION_SOURCES,
+    DECISION_TYPES,
+    DELIBERATION_LEVELS,
     EXECUTION_MODES,
     OUTCOME_STATUSES,
     RISK_LEVELS,
@@ -394,6 +399,27 @@ CREATE TABLE IF NOT EXISTS experiences (
     model_id TEXT NOT NULL,
     verification TEXT NOT NULL,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS autonomy_decisions (
+    decision_id TEXT PRIMARY KEY,
+    task_id TEXT,
+    created_at TEXT NOT NULL,
+    decision_type TEXT NOT NULL,
+    autonomy_level TEXT NOT NULL,
+    deliberation_level TEXT NOT NULL,
+    autonomy_mode TEXT NOT NULL,
+    risk_level TEXT NOT NULL,
+    reversible INTEGER NOT NULL,
+    user_interruption INTEGER NOT NULL,
+    requires_authorization INTEGER NOT NULL DEFAULT 0,
+    decision_source TEXT NOT NULL,
+    verification_type TEXT NOT NULL DEFAULT 'none',
+    outcome TEXT NOT NULL DEFAULT 'unverified',
+    user_override INTEGER,
+    unauthorized_action INTEGER NOT NULL DEFAULT 0,
+    model_ids_json TEXT NOT NULL DEFAULT '[]',
+    notes TEXT NOT NULL DEFAULT ''
 );
 
 """
@@ -1865,7 +1891,7 @@ class Ledger:
         row = self._conn.execute(
             """
             SELECT event_type, payload_json FROM audit_events
-            WHERE event_type IN ('policy_activated', 'policy_rolled_back', 'policy_pricing_updated', 'policy_model_tiers_updated', 'policy_role_denylist_updated')
+            WHERE event_type IN ('policy_activated', 'policy_rolled_back', 'policy_pricing_updated', 'policy_model_tiers_updated', 'policy_role_denylist_updated', 'policy_autonomy_updated')
             ORDER BY id DESC LIMIT 1
             """
         ).fetchone()
@@ -3874,6 +3900,178 @@ class Ledger:
             "alias_matches": alias_matches,
             "unmapped_models": unmapped_models,
         }
+
+    def _autonomy_decisions_table_exists(self) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='autonomy_decisions'"
+            ).fetchone()
+            is not None
+        )
+
+    def record_autonomy_decision(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Persist a privacy-safe autonomous decision event (no raw code or secrets)."""
+        if not isinstance(payload, dict):
+            raise ValueError("autonomy decision payload must be a JSON object")
+        decision_id = str(payload.get("decision_id") or secrets.token_hex(16)).strip()
+        if not decision_id:
+            raise ValueError("decision_id must be a non-empty string")
+        task_id = str(payload["task_id"]).strip() if payload.get("task_id") is not None else None
+        decision_type = str(payload.get("decision_type") or "")
+        if decision_type not in DECISION_TYPES:
+            raise ValueError(f"invalid decision_type: {decision_type!r}; allowed: {', '.join(DECISION_TYPES)}")
+        autonomy_level = str(payload.get("autonomy_level") or "")
+        if autonomy_level not in AUTONOMY_LEVELS:
+            raise ValueError(f"invalid autonomy_level: {autonomy_level!r}; allowed: {', '.join(AUTONOMY_LEVELS)}")
+        deliberation_level = str(payload.get("deliberation_level") or "D0")
+        if deliberation_level not in DELIBERATION_LEVELS:
+            raise ValueError(f"invalid deliberation_level: {deliberation_level!r}; allowed: {', '.join(DELIBERATION_LEVELS)}")
+        autonomy_mode = str(payload.get("autonomy_mode") or "balanced")
+        if autonomy_mode not in AUTONOMY_MODES:
+            raise ValueError(f"invalid autonomy_mode: {autonomy_mode!r}; allowed: {', '.join(AUTONOMY_MODES)}")
+        risk_level = str(payload.get("risk_level") or "medium")
+        if risk_level not in RISK_LEVELS:
+            raise ValueError(f"invalid risk_level: {risk_level!r}; allowed: {', '.join(RISK_LEVELS)}")
+        decision_source = str(payload.get("decision_source") or "")
+        if decision_source not in DECISION_SOURCES:
+            raise ValueError(f"invalid decision_source: {decision_source!r}; allowed: {', '.join(DECISION_SOURCES)}")
+        verification_type = str(payload.get("verification_type") or "none")
+        if verification_type not in VERIFICATION_TYPES:
+            raise ValueError(f"invalid verification_type: {verification_type!r}; allowed: {', '.join(VERIFICATION_TYPES)}")
+        outcome = str(payload.get("outcome") or "unverified")
+        if outcome not in OUTCOME_STATUSES:
+            raise ValueError(f"invalid outcome: {outcome!r}; allowed: {', '.join(OUTCOME_STATUSES)}")
+        reversible = int(bool(payload.get("reversible", True)))
+        user_interruption = int(bool(payload.get("user_interruption", autonomy_level == "A4")))
+        requires_authorization = int(bool(payload.get("requires_authorization", False)))
+        raw_override = payload.get("user_override")
+        if raw_override is None:
+            user_override: Optional[int] = None
+        elif isinstance(raw_override, bool):
+            user_override = int(raw_override)
+        else:
+            raise ValueError("user_override must be a boolean or null")
+        unauthorized_action = int(bool(payload.get("unauthorized_action", False)))
+        raw_models = payload.get("model_ids") or []
+        if not isinstance(raw_models, list) or not all(isinstance(m, str) for m in raw_models):
+            raise ValueError("model_ids must be a list of strings")
+        model_ids = [m.strip() for m in raw_models if m.strip()]
+        raw_notes = str(payload.get("notes") or "")
+        assert_no_secret(raw_notes, "autonomy.notes")
+        notes = raw_notes.strip()[:500]
+        now = utc_now_iso()
+
+        with self.transaction():
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS autonomy_decisions (
+                    decision_id TEXT PRIMARY KEY,
+                    task_id TEXT,
+                    created_at TEXT NOT NULL,
+                    decision_type TEXT NOT NULL,
+                    autonomy_level TEXT NOT NULL,
+                    deliberation_level TEXT NOT NULL,
+                    autonomy_mode TEXT NOT NULL,
+                    risk_level TEXT NOT NULL,
+                    reversible INTEGER NOT NULL,
+                    user_interruption INTEGER NOT NULL,
+                    requires_authorization INTEGER NOT NULL DEFAULT 0,
+                    decision_source TEXT NOT NULL,
+                    verification_type TEXT NOT NULL DEFAULT 'none',
+                    outcome TEXT NOT NULL DEFAULT 'unverified',
+                    user_override INTEGER,
+                    unauthorized_action INTEGER NOT NULL DEFAULT 0,
+                    model_ids_json TEXT NOT NULL DEFAULT '[]',
+                    notes TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                INSERT INTO autonomy_decisions (
+                    decision_id, task_id, created_at, decision_type, autonomy_level,
+                    deliberation_level, autonomy_mode, risk_level, reversible,
+                    user_interruption, requires_authorization, decision_source,
+                    verification_type, outcome, user_override, unauthorized_action,
+                    model_ids_json, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(decision_id) DO UPDATE SET
+                    verification_type=excluded.verification_type,
+                    outcome=excluded.outcome,
+                    user_override=excluded.user_override,
+                    unauthorized_action=excluded.unauthorized_action,
+                    notes=excluded.notes
+                """,
+                (
+                    decision_id,
+                    task_id,
+                    now,
+                    decision_type,
+                    autonomy_level,
+                    deliberation_level,
+                    autonomy_mode,
+                    risk_level,
+                    reversible,
+                    user_interruption,
+                    requires_authorization,
+                    decision_source,
+                    verification_type,
+                    outcome,
+                    user_override,
+                    unauthorized_action,
+                    json.dumps(model_ids, ensure_ascii=False),
+                    notes,
+                ),
+            )
+        return {
+            "decision_id": decision_id,
+            "task_id": task_id,
+            "created_at": now,
+            "decision_type": decision_type,
+            "autonomy_level": autonomy_level,
+            "deliberation_level": deliberation_level,
+            "autonomy_mode": autonomy_mode,
+            "outcome": outcome,
+            "verification_type": verification_type,
+            "user_interruption": bool(user_interruption),
+            "user_override": None if user_override is None else bool(user_override),
+            "unauthorized_action": bool(unauthorized_action),
+            "model_ids": model_ids,
+        }
+
+    def list_autonomy_decisions(self, *, limit: int = 200) -> List[Dict[str, Any]]:
+        """List recent autonomous decision rows without mutating older ledgers."""
+        if not self._autonomy_decisions_table_exists():
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT * FROM autonomy_decisions
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["reversible"] = bool(item["reversible"])
+            item["user_interruption"] = bool(item["user_interruption"])
+            item["requires_authorization"] = bool(item["requires_authorization"])
+            item["user_override"] = None if item["user_override"] is None else bool(item["user_override"])
+            item["unauthorized_action"] = bool(item["unauthorized_action"])
+            try:
+                item["model_ids"] = json.loads(item.pop("model_ids_json", "[]") or "[]")
+            except json.JSONDecodeError:
+                item["model_ids"] = []
+            out.append(item)
+        return out
+
+    def summarize_autonomy_decisions(self) -> Dict[str, Any]:
+        """Compute summary metrics over recorded autonomous decisions."""
+        from .autonomy import build_autonomy_stats
+
+        rows = self.list_autonomy_decisions(limit=10000)
+        return build_autonomy_stats(rows)
 
 
 def compute_experiment_run_status(

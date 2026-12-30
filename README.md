@@ -191,7 +191,7 @@ cost-aware-router/
 
 ### 项目级 `AGENTS.md` 可选钩子模板
 
-全局 `AGENTS.md` 之外，若希望在某个具体仓库稳定触发拆分、自发审议与账本记录，可在该仓库根目录 `AGENTS.md` 末尾粘贴以下 6 条规则（按仓库路径按需微调）：
+全局 `AGENTS.md` 之外，若希望在某个具体仓库稳定触发拆分、自发审议、自主决策与账本记录，可在该仓库根目录 `AGENTS.md` 末尾粘贴以下 7 条规则（按仓库路径按需微调）：
 
 ```markdown
 ## 成本感知路由钩子（可选）
@@ -200,9 +200,17 @@ cost-aware-router/
 - 任务共享契约/核心文件时，先由主代理串行收口共享文件，再评估剩余独立文件的并行派发（最多 3 并发，写集互不重叠）；不得仅以“同包编译耦合”默认放弃拆分。
 - 派发 `executor` 写代码前，若 `car` 可用先跑一次 `car models --rank` 读取档位、单价与 `role_denylist`；严禁把禁用 `executor` 的高价旗舰模型派去写代码（仅限方案/审查/核实/讨论）。
 - 命中高影响/不可逆/实质不确定性/互斥方案且工具无法廉价验证时，自发加载 `multi-model-deliberation`（无需等待用户点名讨论）。
+- 准备停下来询问用户前，先过自主决策门控 `A0–A4`（`car autonomy decide --input <json>`）：工具可验直接验证（`A0`）、低风险/沿用惯例自主决定（`A1`）、技术不确定性交高级模型复核/审议（`A2/A3`，授权内自动继续）；仅缺失授权、危险操作、未成文业务规则或关键意图缺失时直走 `A4` 问用户，且不中断无依赖子任务。
 - 若本轮发生过 `spawn_agent`、重试、升级或 `D1–D3` 审议，收尾前执行 `car sample record`（不可用/未授权时显式写明 `记录已跳过：<原因>`）。
 - 发生上下文压缩（Compaction）后，涉及任务约束与并行授权须重读磁盘权威文档，不信任摘要复述。
 ```
+
+### 自主决策门控（`A0–A4`）CLI 命令
+
+- `car autonomy decide --input <json|path|-> [--models <id1,id2,...>]`：只读判定当前不确定问题应走 `A0`（工具验证）、`A1`（主代理决定）、`A2`（单高级模型复核 `D1`）、`A3`（多模型审议 `D2/D3`）还是 `A4`（直达人工确认），并在需要 `A2/A3` 且提供候选模型时推荐合规模型。
+- `car autonomy record --input <json|path|->`：向账本 `autonomy_decisions` 表记录决策等级、验证结果、是否打断/否决用户及是否越权（不含原始代码与密钥）。
+- `car autonomy stats`：汇总打断率、否决率、自主决策成功率、返工率及越权计数。
+- `car policy set-autonomy-mode --version <ver> --mode conservative|balanced|autonomous [--description <text>]`：仅切换 `tunable.autonomy_mode` 并激活新策略版本（任何模式均不得削弱授权与安全红线）。
 
 ### 升级与回滚
 

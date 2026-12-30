@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .autonomy import build_autonomy_stats, classify_autonomy_decision
 from .budget import BudgetError, evaluate_call_budget
 from .capabilities import build_capability_profiles
 from .deliberation import (
@@ -49,6 +50,7 @@ from .evolution import (
     gate_policy_promotion,
     propose_policy_candidate,
     rollback_policy,
+    update_policy_autonomy_mode,
     update_policy_model_tiers,
     update_policy_role_denylist,
     update_policy_pricing,
@@ -65,7 +67,14 @@ from .ledger import (
     EXPERIENCE_ERROR_KINDS, EXPERIENCE_CONTEXT_BUCKETS,
     provider_for_model_id, resolve_model_identity,
 )
-from .models import AGENT_ROLES, EvidenceItem, OUTCOME_STATUSES, TASK_CLASSES, TaskSpec
+from .models import (
+    AGENT_ROLES,
+    AUTONOMY_MODES,
+    EvidenceItem,
+    OUTCOME_STATUSES,
+    TASK_CLASSES,
+    TaskSpec,
+)
 from .policy import (
     PolicyError,
     load_active_or_fallback,
@@ -641,6 +650,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="JSON file path or inline JSON object mapping model_id to list of forbidden role names.",
     )
     p_prd.add_argument("--description", default="", help="Optional description for this role_denylist update.")
+    p_pam = p_pol_sub.add_parser(
+        "set-autonomy-mode",
+        help="Explicit operator-initiated tunable.autonomy_mode update (conservative, balanced, or autonomous).",
+    )
+    p_pam.add_argument("--version", required=True, help="New policy version identifier (must not already exist).")
+    p_pam.add_argument("--mode", required=True, choices=AUTONOMY_MODES, help="Autonomy mode to activate.")
+    p_pam.add_argument("--description", default="", help="Optional description for this autonomy_mode update.")
     p_pg = p_pol_sub.add_parser("gate")
     p_pg.add_argument("--candidate-version", required=True)
     p_pg.add_argument("--baseline-heldout", default=None)
@@ -852,6 +868,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_sampling_sub = p_sampling.add_subparsers(dest="sampling_cmd", required=True)
     p_sampling_health = p_sampling_sub.add_parser("health")
     p_sampling_health.add_argument("--models", default="", help="Optional comma-separated live model IDs to compute coverage and alias hints.")
+
+    p_auto = sub.add_parser(
+        "autonomy",
+        help="Autonomous Decision Gate (A0-A4): classify whether to verify, decide, review, deliberate, or ask the user.",
+    )
+    p_auto_sub = p_auto.add_subparsers(dest="autonomy_cmd", required=True)
+    p_auto_dec = p_auto_sub.add_parser("decide", help="Classify a decision point into A0-A4 (read-only).")
+    p_auto_dec.add_argument("--input", required=True, help="Decision JSON string, file path, or '-'.")
+    p_auto_dec.add_argument(
+        "--models",
+        default="",
+        help="Optional comma-separated exact native model IDs to suggest eligible reviewer/critic models for A2/A3.",
+    )
+    p_auto_rec = p_auto_sub.add_parser("record", help="Record an autonomous decision outcome in the ledger.")
+    p_auto_rec.add_argument("--input", required=True, help="Decision outcome JSON string, file path, or '-'.")
+    p_auto_sub.add_parser("stats", help="Aggregate autonomy decision metrics from the ledger (read-only).")
 
     p_aud = sub.add_parser("export-audit", help="Export recent audit events.")
     p_aud.add_argument("--limit", type=int, default=50)
@@ -1146,6 +1178,76 @@ def main(argv: Optional[List[str]] = None) -> int:
                 errors = validate_subtasks_proposal(subtasks)
                 return _emit({"valid": not errors, "errors": errors}, 0 if not errors else 2)
 
+        if args.command == "autonomy" and args.autonomy_cmd == "stats":
+            if not paths["db"].exists():
+                return _emit(build_autonomy_stats([]))
+            with Ledger(paths["db"], read_only=True) as ledger:
+                return _emit(ledger.summarize_autonomy_decisions())
+
+        if args.command == "autonomy" and args.autonomy_cmd == "decide":
+            payload = _load_json_arg(args.input)
+            if not isinstance(payload, dict):
+                raise TaskInputError("autonomy decide input must be a JSON object")
+            cfg = policy.get("tunable") or {}
+            decision = classify_autonomy_decision(
+                decision_type=str(payload.get("decision_type", "technical_choice")),
+                risk_level=str(payload.get("risk_level", "medium")),
+                reversible=_parse_bool(payload.get("reversible", True), "reversible"),
+                side_effect_level=str(payload.get("side_effect_level", "read_only")),
+                requires_authorization=_parse_bool(payload.get("requires_authorization", False), "requires_authorization"),
+                has_authorization=_parse_bool(payload.get("has_authorization", True), "has_authorization"),
+                deterministic_check_sufficient=_parse_bool(
+                    payload.get("deterministic_check_sufficient", False), "deterministic_check_sufficient"
+                ),
+                has_project_convention=_parse_bool(
+                    payload.get("has_project_convention", False), "has_project_convention"
+                ),
+                has_business_doc_evidence=_parse_bool(
+                    payload.get("has_business_doc_evidence", False), "has_business_doc_evidence"
+                ),
+                material_uncertainty=_parse_bool(payload.get("material_uncertainty", False), "material_uncertainty"),
+                existing_disagreement=_parse_bool(
+                    payload.get("existing_disagreement", False), "existing_disagreement"
+                ),
+                user_requested_deliberation=_parse_bool(
+                    payload.get("user_requested_deliberation", False), "user_requested_deliberation"
+                ),
+                autonomy_mode=payload.get("autonomy_mode") or cfg.get("autonomy_mode", "balanced"),
+                independent_subtasks=int(payload.get("independent_subtasks", 1) or 1),
+            )
+            out: Dict[str, Any] = decision.to_dict()
+            out["policy_version"] = str(policy.get("version", "v1"))
+            avail = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else []
+            if decision.recommended_roles and avail:
+                task_class = (
+                    "arch_decision"
+                    if decision.decision_type == "architecture_tradeoff"
+                    else "conflict_resolution"
+                    if payload.get("existing_disagreement")
+                    else "high_impact_decision"
+                    if decision.level == "A3"
+                    else "standard_bugfix"
+                )
+                synth_task = TaskSpec(
+                    task_id=str(payload.get("task_id") or f"auto-{uuid.uuid4().hex[:8]}"),
+                    task_class=task_class,
+                    risk_level=str(payload.get("risk_level", "medium")),
+                    reversible=_parse_bool(payload.get("reversible", True), "reversible"),
+                    side_effect_level="read_only",
+                    material_uncertainty=decision.level in ("A2", "A3"),
+                    existing_disagreement=_parse_bool(
+                        payload.get("existing_disagreement", False), "existing_disagreement"
+                    ),
+                    deterministic_check_sufficient=False,
+                    user_requested_deliberation=_parse_bool(
+                        payload.get("user_requested_deliberation", False), "user_requested_deliberation"
+                    ),
+                )
+                routed = route_task(synth_task, policy, available_models=avail)
+                out["suggested_models"] = list(zip(routed.roles, routed.selected_models))
+                out["routing_warnings"] = routed.warnings
+            return _emit(out)
+
         if args.command == "sampling" and args.sampling_cmd == "health":
             avail = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else []
             if not paths["db"].exists():
@@ -1242,20 +1344,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                 } for mid, p in profiles.items()},
             })
 
-        # experience add, sample record, and manual policy updates must never bootstrap a ledger: require an initialized, healthy ledger first.
+        # experience add, sample record, autonomy record, and manual policy updates must never bootstrap a ledger: require an initialized, healthy ledger first.
         if (
             (args.command == "experience" and args.experience_cmd == "add")
             or (args.command == "sample" and args.sample_cmd == "record")
-            or (args.command == "policy" and args.policy_cmd in ("set-pricing", "set-tiers", "set-role-denylist"))
+            or (args.command == "autonomy" and args.autonomy_cmd == "record")
+            or (args.command == "policy" and args.policy_cmd in ("set-pricing", "set-tiers", "set-role-denylist", "set-autonomy-mode"))
         ) and authoritative_policy is None:
             if args.command == "experience":
                 action_label = "recording experiences"
             elif args.command == "sample":
                 action_label = "recording samples"
+            elif args.command == "autonomy":
+                action_label = "recording autonomy decisions"
             elif args.policy_cmd == "set-tiers":
                 action_label = "updating model tiers"
             elif args.policy_cmd == "set-role-denylist":
                 action_label = "updating role denylist"
+            elif args.policy_cmd == "set-autonomy-mode":
+                action_label = "updating autonomy mode"
             else:
                 action_label = "updating pricing"
             out = {
@@ -1765,6 +1872,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "role_denylist": updated["tunable"]["role_denylist"],
                         }
                     )
+                if args.policy_cmd == "set-autonomy-mode":
+                    updated = update_policy_autonomy_mode(
+                        ledger,
+                        autonomy_mode=args.mode,
+                        new_version=args.version,
+                        active_path=paths["active_policy"],
+                        snapshots_dir=paths["snapshots"],
+                        description=args.description,
+                    )
+                    return _emit(
+                        {
+                            "status": "active",
+                            "version": updated["version"],
+                            "parent_version": updated["parent_version"],
+                            "autonomy_mode": updated["tunable"]["autonomy_mode"],
+                        }
+                    )
 
             if args.command == "replay":
                 baseline_pol = _resolve_policy_ref(args.baseline, ledger, policy)
@@ -1970,6 +2094,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "verification": args.verification,
                         }
                     )
+
+            if args.command == "autonomy" and args.autonomy_cmd == "record":
+                payload = _load_json_arg(args.input)
+                try:
+                    recorded = ledger.record_autonomy_decision(payload)
+                except ValueError as exc:
+                    return _emit({"error": "ValueError", "message": str(exc)}, 2)
+                return _emit(recorded)
 
         return _emit({"error": "Unhandled command"}, 1)
     except SchemaIncompatibleError as exc:

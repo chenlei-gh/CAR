@@ -22,7 +22,7 @@ from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 from .budget import compute_evolution_budget_allowance
 from .evaluation import TRUSTED_VERIFICATION_TYPES, compute_metrics
 from .ledger import Ledger
-from .models import utc_now_iso
+from .models import AUTONOMY_MODES, utc_now_iso
 from .policy import (
     MODEL_TIER_NAMES,
     PolicyError,
@@ -1183,6 +1183,70 @@ def update_policy_role_denylist(
                 "version": new_version,
                 "previous_version": prev_version,
                 "role_denylist": normalized,
+            },
+        )
+        snap_box[0] = snap
+    return updated
+
+
+def update_policy_autonomy_mode(
+    ledger: Ledger,
+    autonomy_mode: str,
+    new_version: str,
+    active_path: Path,
+    snapshots_dir: Path,
+    *,
+    description: str = "",
+) -> Dict[str, Any]:
+    """Explicit operator-initiated ``tunable.autonomy_mode`` update.
+
+    Creates and activates a new policy version whose ONLY change relative to the
+    current authoritative active policy is ``tunable.autonomy_mode``.
+    """
+    new_version = _validate_policy_version_id(new_version, "new_version")
+    if not isinstance(autonomy_mode, str) or autonomy_mode.strip() not in AUTONOMY_MODES:
+        raise PolicyError(
+            f"Invalid autonomy_mode: {autonomy_mode!r}; allowed: {', '.join(AUTONOMY_MODES)}"
+        )
+    normalized_mode = autonomy_mode.strip()
+    snapshot_path = _resolve_snapshot_path(snapshots_dir, new_version)
+
+    with _operator_policy_transaction(ledger, active_path, snapshot_path) as snap_box:
+        current, prev_version = _load_authoritative_for_operator_update(
+            ledger, new_version, "updating autonomy mode"
+        )
+        updated = copy.deepcopy(current)
+        updated["version"] = new_version
+        updated["parent_version"] = prev_version
+        updated["created_at"] = utc_now_iso()
+        updated["status"] = "active"
+        updated["description"] = (
+            description.strip()
+            if isinstance(description, str) and description.strip()
+            else f"Manual autonomy_mode update ({normalized_mode}) from {prev_version}"
+        )
+        updated_tunable = dict(updated.get("tunable") or {})
+        updated_tunable["autonomy_mode"] = normalized_mode
+        updated["tunable"] = updated_tunable
+
+        snap = _commit_operator_policy_version(
+            ledger,
+            current=current,
+            prev_version=prev_version,
+            updated=updated,
+            new_version=new_version,
+            active_path=active_path,
+            snapshots_dir=snapshots_dir,
+            snapshot_path=snapshot_path,
+            audit_event_type="policy_autonomy_updated",
+            audit_detail=(
+                f"Updated autonomy_mode via manual operator command: {prev_version} -> {new_version} "
+                f"(autonomy_mode={normalized_mode})"
+            ),
+            audit_payload={
+                "version": new_version,
+                "previous_version": prev_version,
+                "autonomy_mode": normalized_mode,
             },
         )
         snap_box[0] = snap
