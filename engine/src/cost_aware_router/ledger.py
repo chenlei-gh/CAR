@@ -4024,10 +4024,15 @@ class Ledger:
                     model_ids_json, notes
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(decision_id) DO UPDATE SET
+                    user_interruption=excluded.user_interruption,
+                    decision_source=excluded.decision_source,
                     verification_type=excluded.verification_type,
                     outcome=excluded.outcome,
                     user_override=excluded.user_override,
                     unauthorized_action=excluded.unauthorized_action,
+                    model_ids_json=CASE WHEN excluded.model_ids_json != '[]'
+                                        THEN excluded.model_ids_json
+                                        ELSE autonomy_decisions.model_ids_json END,
                     notes=excluded.notes
                 """,
                 (

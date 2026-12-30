@@ -363,6 +363,51 @@ class AutonomyDecisionTest(unittest.TestCase):
                     self.assertEqual(gate["level"], "A4")
                     self.assertEqual(gate["decision_type"], meta.get("decision_type", "factual_check"))
 
+                    code_plan, out_plan = _run_cli(
+                        "--data-dir", tmp, "plan-deliberation", "--input", json.dumps(task.to_dict())
+                    )
+                    self.assertEqual(code_plan, 2)
+                    self.assertTrue(out_plan["blocked"])
+                    self.assertEqual(out_plan["plan"]["level"], "D0")
+                    self.assertEqual(out_plan["plan"]["roles"], [])
+
+                    code_wf, out_wf = _run_cli(
+                        "--data-dir", tmp, "workflow", "start", "--input", json.dumps(task.to_dict())
+                    )
+                    self.assertEqual(code_wf, 2)
+                    self.assertEqual(out_wf["error"], "AutonomyGateBlocked")
+
+                    code_dec, out_dec = _run_cli(
+                        "--data-dir", tmp, "autonomy", "decide", "--input", json.dumps({
+                            "task_class": cls, **meta,
+                            "deterministic_check_sufficient": True,
+                        })
+                    )
+                    self.assertEqual(code_dec, 2)
+                    self.assertEqual(out_dec["level"], "A4")
+                    self.assertFalse(out_dec["execution_allowed"])
+
+    def test_autonomy_record_upsert_updates_interruption_and_models(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with Ledger(Path(tmp) / "ledger.sqlite3") as ledger:
+                ledger.record_autonomy_decision({
+                    "decision_id": "upsert-1", "decision_type": "technical_choice",
+                    "autonomy_level": "A2", "decision_source": "independent_review",
+                    "user_interruption": True, "outcome": "unverified",
+                    "model_ids": ["p/model-a"], "notes": "before review",
+                })
+                ledger.record_autonomy_decision({
+                    "decision_id": "upsert-1", "decision_type": "technical_choice",
+                    "autonomy_level": "A2", "decision_source": "independent_review",
+                    "user_interruption": "false", "verification_type": "deterministic",
+                    "outcome": "pass",
+                })
+                rows = ledger.list_autonomy_decisions()
+                self.assertEqual(len(rows), 1)
+                self.assertFalse(rows[0]["user_interruption"])
+                self.assertEqual(rows[0]["outcome"], "pass")
+                self.assertEqual(rows[0]["model_ids"], ["p/model-a"])
+
     def test_panel_completeness_and_d0(self) -> None:
         policy = load_default_policy()
         task = TaskSpec(task_id="arch", task_class="arch_decision", risk_level="low")
@@ -568,9 +613,10 @@ class AutonomyDecisionTest(unittest.TestCase):
                 "--data-dir", tmp, "autonomy", "decide",
                 "--input", json.dumps({"requires_authorization": True}),
             )
-            self.assertEqual(code, 0)
+            self.assertEqual(code, 2)
             self.assertEqual(dec_auth["level"], "A4")
             self.assertTrue(dec_auth["requires_user_confirmation"])
+            self.assertFalse(dec_auth["execution_allowed"])
 
             # CLI autonomy decide respects role_denylist partial assignment without shifting roles.
             code, _ = _run_cli(
@@ -579,6 +625,7 @@ class AutonomyDecisionTest(unittest.TestCase):
                 "--denylist", json.dumps({"p1/only-verifier": ["reviewer"]}),
             )
             self.assertEqual(code, 0)
+            # Partial panel must exit 2 with execution_allowed False.
             code, dec_partial = _run_cli(
                 "--data-dir", tmp, "autonomy", "decide",
                 "--models", "p1/only-verifier",
@@ -589,7 +636,7 @@ class AutonomyDecisionTest(unittest.TestCase):
                     "existing_disagreement": True,
                 }),
             )
-            self.assertEqual(code, 0)
+            self.assertEqual(code, 2)
             self.assertEqual(dec_partial["recommended_roles"], ["reviewer", "verifier"])
             self.assertFalse(dec_partial["execution_allowed"])
             self.assertEqual(dec_partial["suggested_models"], [])

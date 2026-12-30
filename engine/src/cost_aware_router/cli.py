@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .autonomy import build_autonomy_stats, classify_autonomy_decision
+from .autonomy import build_autonomy_stats, classify_autonomy_decision, decide_autonomy_for_task
 from .budget import BudgetError, evaluate_call_budget
 from .capabilities import build_capability_profiles
 from .deliberation import (
@@ -1118,12 +1118,29 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.command == "plan-deliberation":
             task = _task_from_dict(_load_json_arg(args.input))
+            gate = decide_autonomy_for_task(
+                task,
+                policy.get("tunable", {}),
+                frozen_guardrails=policy.get("frozen_guardrails", {}),
+            )
             plan = decide_deliberation_level(
                 task,
                 tunable=policy.get("tunable", {}),
                 frozen_guardrails=policy.get("frozen_guardrails", {}),
             )
-            return _emit({"task_id": task.task_id, "plan": plan.to_dict()})
+            out = {"task_id": task.task_id, "plan": plan.to_dict(), "autonomy": gate.to_dict()}
+            if gate.level == "A4":
+                out["blocked"] = True
+                out["requires_user_confirmation"] = True
+                out["blocking_reason"] = gate.reason
+                out["plan"] = {
+                    **plan.to_dict(), "level": "D0", "roles": [],
+                    "requires_cross_exam_if_divergent": False,
+                    "max_cross_exam_rounds": 0, "max_extra_rounds": 0,
+                    "reason": gate.reason, "check_first_with_tools": True,
+                }
+                return _emit(out, 2)
+            return _emit(out)
 
         if args.command == "validate-deliberation":
             payload = _load_json_arg(args.input)
@@ -1291,7 +1308,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if missing:
                     out["unassigned_roles"] = missing
                 out["routing_warnings"] = routed.warnings
-            return _emit(out)
+            if decision.level == "A4":
+                out["execution_allowed"] = False
+            return _emit(out, 2 if decision.level == "A4" or out.get("execution_allowed") is False else 0)
 
         if args.command == "sampling" and args.sampling_cmd == "health":
             avail = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else []
@@ -2035,13 +2054,27 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.command == "workflow":
                 if args.workflow_cmd == "start":
                     task = _task_from_dict(_load_json_arg(args.input))
+                    gate = decide_autonomy_for_task(
+                        task,
+                        policy.get("tunable", {}),
+                        frozen_guardrails=policy.get("frozen_guardrails", {}),
+                    )
+                    if gate.level == "A4":
+                        return _emit({
+                            "error": "AutonomyGateBlocked",
+                            "message": gate.reason,
+                            "task_id": task.task_id,
+                            "autonomy": gate.to_dict(),
+                            "requires_user_confirmation": True,
+                        }, 2)
                     res = workflow_start(
                         ledger,
                         task,
                         tunable=policy.get("tunable", {}),
                         frozen_guardrails=policy.get("frozen_guardrails", {}),
                     )
-                    return _emit(res)
+                    res["autonomy"] = gate.to_dict()
+                    return _emit(res, 2 if gate.requires_user_confirmation else 0)
                 if args.workflow_cmd == "next":
                     return _emit(workflow_next(ledger, args.task_id))
                 if args.workflow_cmd == "submit":
