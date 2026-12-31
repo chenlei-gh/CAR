@@ -73,8 +73,12 @@ from .models import (
     BUDGET_MODES,
     EvidenceItem,
     OUTCOME_STATUSES,
+    SAMPLE_KINDS,
+    SAMPLE_PROVENANCES,
+    SYNTHETIC_SAMPLE_KINDS,
     TASK_CLASSES,
     TaskSpec,
+    utc_now_iso,
 )
 from .policy import (
     PolicyError,
@@ -444,6 +448,7 @@ class TaskInputError(ValueError):
 
 
 _TASK_ALLOWED_FIELDS = frozenset(f.name for f in dataclasses.fields(TaskSpec))
+_TASK_ENVELOPE_FIELDS = frozenset(("sample_kind", "provenance", "is_synthetic", "host_thread_id"))
 _TASK_FIELD_ALIAS_HINTS: Dict[str, str] = {
     "task_type": "task_class",
     "type": "task_class",
@@ -460,10 +465,11 @@ def _task_from_dict(data: Dict[str, Any]) -> TaskSpec:
         raise TaskInputError(
             f"Task input must be a JSON object, got {type(data).__name__}."
         )
-    unknown = sorted(set(data.keys()) - _TASK_ALLOWED_FIELDS)
+    allowed_all = _TASK_ALLOWED_FIELDS | _TASK_ENVELOPE_FIELDS
+    unknown = sorted(set(data.keys()) - allowed_all)
     if unknown:
         hints: List[str] = []
-        allowed_sorted = sorted(_TASK_ALLOWED_FIELDS)
+        allowed_sorted = sorted(allowed_all)
         for key in unknown:
             mapped = _TASK_FIELD_ALIAS_HINTS.get(key)
             if mapped:
@@ -478,9 +484,34 @@ def _task_from_dict(data: Dict[str, Any]) -> TaskSpec:
             f"Use 'metadata' for custom caller fields. "
             f"Allowed fields: {', '.join(allowed_sorted)}."
         )
-    metadata = data.get("metadata")
-    if metadata is not None and not isinstance(metadata, dict):
-        raise TaskInputError(f"metadata must be a JSON object, got {type(metadata).__name__}.")
+    metadata_raw = data.get("metadata")
+    if metadata_raw is not None and not isinstance(metadata_raw, dict):
+        raise TaskInputError(f"metadata must be a JSON object, got {type(metadata_raw).__name__}.")
+    metadata: Dict[str, Any] = dict(metadata_raw) if isinstance(metadata_raw, dict) else {}
+    if "sample_kind" in data and data["sample_kind"] is not None:
+        sk = str(data["sample_kind"]).strip()
+        if sk not in SAMPLE_KINDS:
+            raise TaskInputError(f"Unknown sample_kind {data['sample_kind']!r}. Allowed values: {', '.join(SAMPLE_KINDS)}.")
+        metadata.setdefault("sample_kind", sk)
+        if sk in SYNTHETIC_SAMPLE_KINDS:
+            metadata["is_synthetic"] = True
+    if "provenance" in data and data["provenance"] is not None:
+        pv = str(data["provenance"]).strip()
+        if pv not in SAMPLE_PROVENANCES:
+            raise TaskInputError(f"Unknown provenance {data['provenance']!r}. Allowed values: {', '.join(SAMPLE_PROVENANCES)}.")
+        metadata.setdefault("provenance", pv)
+    if "is_synthetic" in data and data["is_synthetic"] is not None:
+        if not isinstance(data["is_synthetic"], bool):
+            raise TaskInputError("is_synthetic must be a boolean.")
+        metadata.setdefault("is_synthetic", data["is_synthetic"])
+        if metadata.get("sample_kind") in SYNTHETIC_SAMPLE_KINDS:
+            metadata["is_synthetic"] = True
+    if "host_thread_id" in data and data["host_thread_id"] is not None:
+        if not isinstance(data["host_thread_id"], str):
+            raise TaskInputError("host_thread_id must be a string.")
+        htid = data["host_thread_id"].strip()
+        if htid:
+            metadata.setdefault("host_thread_id", htid)
     task_id = data.get("task_id") or f"task_{uuid.uuid4().hex[:10]}"
     task_class = data.get("task_class", "standard_bugfix")
     if not isinstance(task_class, str) or task_class not in TASK_CLASSES:
@@ -522,7 +553,7 @@ def _task_from_dict(data: Dict[str, Any]) -> TaskSpec:
         requires_external_research=_parse_bool(
             data.get("requires_external_research"), "requires_external_research", default=False
         ),
-        metadata=data.get("metadata") or {},
+        metadata=metadata,
     )
 
 
@@ -1090,7 +1121,7 @@ def _build_telemetry_lag_report(
     ledger_total_events: int,
     pending_import_events: int,
     unmatched_threads_count: int,
-) -> Tuple[Dict[str, int], List[str]]:
+) -> Tuple[Dict[str, int], List[str], List[str]]:
     log_total_lines = int(parsed.get("total_lines", 0))
     log_events_parsed = int(parsed.get("events_parsed", 0))
     log_ignored_events = int(parsed.get("ignored_events", 0))
@@ -1111,6 +1142,7 @@ def _build_telemetry_lag_report(
         "pending_import_events": pending_import,
     }
     warnings: List[str] = []
+    info: List[str] = []
     if pending_import > 0:
         warnings.append(
             f"{pending_import} parsed telemetry event(s) are pending import into the ledger; "
@@ -1121,8 +1153,12 @@ def _build_telemetry_lag_report(
             f"Telemetry log has {log_total_lines} line(s) but 0 allow-listed agent events were parsed "
             f"({log_ignored_events} ignored, {log_malformed_lines} malformed)."
         )
-    if log_vs_ledger_lines_delta > 0:
+    if log_malformed_lines > 0:
         warnings.append(
+            f"Telemetry log contains {log_malformed_lines} malformed line(s) that could not be parsed."
+        )
+    if log_vs_ledger_lines_delta > 0:
+        info.append(
             f"Telemetry log has {log_total_lines} total lines vs {ledger_total} imported event(s) in ledger "
             f"(delta={log_vs_ledger_lines_delta}; {log_ignored_events} non-allowlisted ignored, "
             f"{log_malformed_lines} malformed)."
@@ -1132,7 +1168,7 @@ def _build_telemetry_lag_report(
             f"{int(unmatched_threads_count)} telemetry thread(s) have no linked CAR task; "
             "run 'car telemetry reconcile' to audit coverage."
         )
-    return telemetry_lag, warnings
+    return telemetry_lag, warnings, info
 
 
 def _execute_route_command(
@@ -1175,10 +1211,18 @@ def _execute_route_command(
             "Model intelligence pricing used for unpriced --models entries "
             f"(reference track is upstream list price, not channel billing): {intel_injected}"
         )
+    route_snapshot_id: Optional[str] = None
+    pending_checkpoint_key: Optional[str] = None
+    pending_checkpoint_created: Optional[bool] = None
     if args.record and ledger is not None:
         meta_to_store = dict(task.metadata) if isinstance(task.metadata, dict) else {}
         if decision.decision_snapshot:
-            meta_to_store["decision_snapshot"] = decision.decision_snapshot
+            route_snapshot_id = f"rs_{uuid.uuid4().hex[:12]}"
+            snap_entry = dict(decision.decision_snapshot)
+            snap_entry["route_snapshot_id"] = route_snapshot_id
+            snap_entry["recorded_at"] = utc_now_iso()
+            meta_to_store["decision_snapshot"] = snap_entry
+            meta_to_store["route_snapshots"] = [snap_entry]
         ledger.record_task(
             task_id=task.task_id,
             task_class=task.task_class,
@@ -1199,6 +1243,22 @@ def _execute_route_command(
             is_exploration=decision.is_exploration,
             metadata=meta_to_store,
         )
+        begin_task_payload: Dict[str, Any] = {
+            "task_id": task.task_id,
+            "task_class": task.task_class,
+            "sample_kind": str(meta_to_store.get("sample_kind") or "real"),
+        }
+        if meta_to_store.get("host_thread_id"):
+            begin_task_payload["host_thread_id"] = str(meta_to_store["host_thread_id"])
+        try:
+            ck = ledger.begin_sample(
+                task=begin_task_payload,
+                route_snapshot_ids=[route_snapshot_id] if route_snapshot_id else None,
+            )
+            pending_checkpoint_key = str(ck.get("checkpoint_key"))
+            pending_checkpoint_created = bool(ck.get("created"))
+        except ValueError as exc:
+            decision.warnings.append(f"Pending sample checkpoint skipped: {exc}")
     if args.compact:
         scheduler_info = decision.phase_plan.get("scheduler")
         if isinstance(scheduler_info, dict) and scheduler_info.get("mode") is not None:
@@ -1211,6 +1271,12 @@ def _execute_route_command(
                 effective_scheduler_mode = "shadow"
             else:
                 effective_scheduler_mode = configured_sched
+        raw_coord = decision.phase_plan.get("coordination") if isinstance(decision.phase_plan, dict) else None
+        coord_compact: Dict[str, Any] = {}
+        if isinstance(raw_coord, dict):
+            for ck_key in ("mode", "parallel_safe", "execution_batches", "batch_of", "conflicts", "wait_policy"):
+                if ck_key in raw_coord:
+                    coord_compact[ck_key] = raw_coord[ck_key]
         out = {
             "task_id": decision.task_id,
             "execution_path": decision.execution_path,
@@ -1224,9 +1290,36 @@ def _execute_route_command(
             "requires_authorization": decision.requires_authorization,
             "budget_mode": decision.budget_plan.get("budget_mode", task.budget_mode),
             "scheduler_mode": effective_scheduler_mode,
+            "coordination": coord_compact,
         }
+        if route_snapshot_id is not None:
+            out["route_snapshot_id"] = route_snapshot_id
+        if pending_checkpoint_key is not None:
+            out["pending_checkpoint_key"] = pending_checkpoint_key
+            out["pending_checkpoint_created"] = pending_checkpoint_created
+        if args.explain:
+            if isinstance(scheduler_info, dict):
+                compact_assignments = [
+                    {k: v for k, v in item.items() if k != "options_considered"}
+                    for item in (scheduler_info.get("assignments") or [])
+                    if isinstance(item, dict)
+                ]
+                out["explanation"] = {
+                    k: v
+                    for k, v in scheduler_info.items()
+                    if k != "assignments" and k != "options_considered"
+                }
+                if compact_assignments:
+                    out["explanation"]["assignments"] = compact_assignments
+            else:
+                out["explanation"] = {"status": "not_applicable"}
     else:
         out = decision.to_dict()
+        if route_snapshot_id is not None:
+            out["route_snapshot_id"] = route_snapshot_id
+        if pending_checkpoint_key is not None:
+            out["pending_checkpoint_key"] = pending_checkpoint_key
+            out["pending_checkpoint_created"] = pending_checkpoint_created
         if intel_injected:
             out["intelligence_pricing_injected"] = intel_injected
         if args.explain:
@@ -1742,7 +1835,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ledger_total_events = 0
                 pending_import_events = len(event_keys)
                 unmatched_threads_count = int(dry_summary.get("unmatched_threads_count", 0))
-            telemetry_lag, lag_warnings = _build_telemetry_lag_report(
+            telemetry_lag, lag_warnings, lag_info = _build_telemetry_lag_report(
                 parsed,
                 ledger_total_events=ledger_total_events,
                 pending_import_events=pending_import_events,
@@ -1758,6 +1851,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "malformed_lines": parsed["malformed_lines"],
                 "telemetry_lag": telemetry_lag,
                 "warnings": lag_warnings,
+                "info": lag_info,
                 "summary": dry_summary,
             })
 
@@ -2829,7 +2923,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     return _emit({"error": "FileNotFoundError", "message": str(exc)}, 2)
                 imp = ledger.import_telemetry_events(parsed["events"])
                 tel_summary = ledger.summarize_telemetry_status()
-                telemetry_lag, lag_warnings = _build_telemetry_lag_report(
+                telemetry_lag, lag_warnings, lag_info = _build_telemetry_lag_report(
                     parsed,
                     ledger_total_events=int(tel_summary.get("total_events", 0)),
                     pending_import_events=0,
@@ -2846,6 +2940,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     **imp,
                     "telemetry_lag": telemetry_lag,
                     "warnings": lag_warnings,
+                    "info": lag_info,
                     "summary": tel_summary,
                 })
 

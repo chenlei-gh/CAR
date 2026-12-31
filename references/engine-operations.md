@@ -5,8 +5,9 @@ On-demand reference for low-frequency `car` CLI maintenance, model intelligence,
 ## 1. Planning, Funnel & Health Diagnostics
 
 - **`car route`**: Read-only by default (never creates or mutates `ledger.sqlite3`, including with `--explain` or `--compact`).
-  - Pass `--record` to persist `decision_snapshot` into `tasks` (requires initialized ledger or exits `2`).
-  - `--compact` returns top-level `budget_mode` and effective `scheduler_mode` (`shadow` / `active` / `off`).
+  - Input JSON accepts optional top-level `sample_kind`, `provenance`, `is_synthetic`, and `host_thread_id` (validated and folded into `metadata`) so it aligns with `car sample record`; unknown/typo fields remain rejected.
+  - Pass `--record` to append an immutable snapshot (with `route_snapshot_id` and `recorded_at`) to `tasks.metadata_json.route_snapshots`, update `decision_snapshot` to the latest snapshot, and idempotently create/update `sample_pending:<task_id>` (requires initialized ledger or exits `2`).
+  - `--compact` returns top-level `budget_mode`, effective `scheduler_mode` (`shadow` / `active` / `off`), and concise `coordination` (`mode`, `parallel_safe`, `execution_batches`, `batch_of`, `conflicts`, `wait_policy`), plus `route_snapshot_id` / `pending_checkpoint_key` when `--record` is set. Passing `--compact --explain` also includes a concise `explanation` without verbose `options_considered`.
   - Under `budget_mode: "strict"`, if all candidates fail trusted-price checks, `proposed_models` / snapshot `recommended_models` retains the price-gated candidates for audit while `selected_models` stays `[]` and `execution_allowed=false` exits `2`.
   - Never dispatch partial, proposed, shadow, or cascade assignments as a complete panel; refresh live models and reroute on missing seats.
 - **`car models --health`**: Run when measured latency/reliability matters for a phase.
@@ -18,10 +19,11 @@ On-demand reference for low-frequency `car` CLI maintenance, model intelligence,
 
 ## 2. Sample Lifecycle, Deviations & Legacy Fallback
 
-- **Long/interrupted tasks (optional start checkpoint):** `car sample begin --input '{"task":{"task_id":"<id>","task_class":"<cls>","sample_kind":"real","host_thread_id":"<optional>"}}'` tracks open tasks (and `autonomy_decision_ids`) so interrupted runs surface in `car sample pending` and `car recover`.
+- **Long/interrupted tasks (auto + optional start checkpoint):** `car route --record` automatically creates/updates `sample_pending:<task_id>` (recording `route_snapshot_ids`). Call `car sample begin --input '{"task":{"task_id":"<id>","task_class":"<cls>","sample_kind":"real","host_thread_id":"<optional>"}}'` explicitly when you need to pre-register `expected_attempts` or `autonomy_decision_ids` before work completes; interrupted runs surface in `car sample pending` and `car recover`.
 - **Closing a task (`car sample record`):**
-  - Detects missing `decision_snapshot`, persists `metadata.bypassed_route` (`true`/`false`), and emits an explicit warning when `bypassed_route=true`.
-  - Returns `recommendation_alignment` comparing `recommended_models` with non-`orchestrator` `actual_models`.
+  - Detects missing `decision_snapshot`/`route_snapshots`, persists `metadata.bypassed_route` (`true`/`false`), and emits an explicit warning when `bypassed_route=true`.
+  - Returns `recommendation_alignment` comparing `recommended_models` with non-`orchestrator` `actual_models`, plus `route_snapshot_count` and `phase_alignments` when multiple snapshots or `route_snapshot_id` links exist.
+  - Optional `route_snapshot_id` on each attempt is merged into `tasks.metadata_json.call_route_links` (`{call_id: route_snapshot_id}`) so multi-phase calls link back to their exact routing snapshot.
   - Pass `deviation_reason` on any attempt deliberately dispatched to a model other than the routed recommendation; stored in `tasks.metadata_json.dispatch_deviations`, merged by `call_id`, and preserved across partial `record_task` updates.
   - Mark non-production runs explicitly with `sample_kind: test|benchmark|rehearsal` so they remain excluded from real routing health (`synthetic_excluded`).
   - Set `latency_ms` or `started_at`+`ended_at` **only** with `duration_source` in `end_to_end|host|manual` (reject `is_batch_shared=true`; never estimate from chat text).
@@ -32,7 +34,7 @@ On-demand reference for low-frequency `car` CLI maintenance, model intelligence,
 ## 3. Autonomy Tracking & Ledger Recovery
 
 - **`car autonomy decide --input <json> [--models <ids>]`**: Read-only A0–A4 classifier; does not write an outcome. `A4` or `execution_allowed: false` exits `2`.
-- **`car autonomy record --input <json>`**: Persists or updates (upserts by `decision_id`) a privacy-safe autonomy decision outcome (`pass|partial|fail|unverified`). Include `task_id` and concise `notes` whenever known; record only models actually called, never simulated checks or proposed assignments.
+- **`car autonomy record --input <json>`**: Persists or updates (upserts by `decision_id`) a privacy-safe autonomy decision outcome (`pass|partial|fail|unverified`). Include `task_id`, resolved `outcome`, and concise `notes` whenever known (avoid orphaned contextless `unverified` entries); record only models actually called, never simulated checks or proposed assignments.
 - **`car autonomy stats`**: Aggregates autonomy outcomes, interruption rates, and rework proxies.
 - **`car recover`**: Strictly DB-only read-only health check. Reports SQLite integrity, schema/policy consistency, held/orphaned reservations, stale pending samples, unmatched telemetry threads, **`unclosed_autonomy_decisions_count` / `unclosed_autonomy_decisions`** (`outcome='unverified'`), and **`real_tasks_missing_snapshot_count`** (the last two emit actionable recommendations without altering `recovery_required` failure semantics).
 
@@ -41,7 +43,7 @@ On-demand reference for low-frequency `car` CLI maintenance, model intelligence,
 - **`car telemetry import [--source <path>] [--dry-run]`**:
   - Imports allow-listed, prompt-free metadata (models, deduplicated token usage, `turn_time_ms`, subagent hierarchy) from local Zed `telemetry.log` without fabricating `cost_usd` or per-completion wall-clock latency.
   - `--dry-run` is strictly non-mutating and never creates an uninitialized `ledger.sqlite3`.
-  - Both `--dry-run` and real `import` return `telemetry_lag` (`log_total_lines`, `log_events_parsed`, `log_ignored_events`, `log_malformed_lines`, `log_non_allowlisted_delta`, `ledger_total_events`, `log_vs_ledger_lines_delta`, `pending_import_events`) and actionable `warnings`.
+  - Both `--dry-run` and real `import` return `telemetry_lag` (`log_total_lines`, `log_events_parsed`, `log_ignored_events`, `log_malformed_lines`, `log_non_allowlisted_delta`, `ledger_total_events`, `log_vs_ledger_lines_delta`, `pending_import_events`), actionable `warnings` (`pending_import_events > 0`, `log_total_lines > 0 and log_events_parsed == 0`, `log_malformed_lines > 0`, `unmatched_threads_count > 0`), and informational `info` (non-actionable `log_vs_ledger_lines_delta` explanation).
 - **`car telemetry status`**: Summarizes imported host telemetry coverage.
 - **`car telemetry reconcile [--link <thread_id>:<task_id>[:<call_id>]] [--enrich]`**: Detects unmatched host threads (emitting `multi_turn_warnings` when aggregating multi-turn threads into one call) and fills `NULL` call fields only.
 

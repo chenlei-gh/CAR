@@ -1047,6 +1047,35 @@ class Ledger:
                                 by_cid[str(entry["call_id"])] = entry
                         if by_cid:
                             merged_meta["dispatch_deviations"] = [by_cid[c] for c in sorted(by_cid)]
+                    old_snaps = old_meta.get("route_snapshots")
+                    new_snaps = metadata.get("route_snapshots")
+                    if isinstance(old_snaps, list) or isinstance(new_snaps, list):
+                        merged_snaps: List[Dict[str, Any]] = []
+                        seen_snap_ids: set = set()
+                        for entry in list(old_snaps or []) + list(new_snaps or []):
+                            if not isinstance(entry, dict):
+                                continue
+                            sid = str(entry.get("route_snapshot_id") or "").strip()
+                            if sid:
+                                if sid in seen_snap_ids:
+                                    continue
+                                seen_snap_ids.add(sid)
+                            merged_snaps.append(entry)
+                        if merged_snaps:
+                            merged_meta["route_snapshots"] = merged_snaps
+                    old_links = old_meta.get("call_route_links")
+                    new_links = metadata.get("call_route_links")
+                    if isinstance(old_links, dict) or isinstance(new_links, dict):
+                        merged_links: Dict[str, str] = {}
+                        for src in (old_links, new_links):
+                            if isinstance(src, dict):
+                                for k, v in src.items():
+                                    ks = str(k).strip()
+                                    vs = str(v).strip()
+                                    if ks and vs:
+                                        merged_links[ks] = vs
+                        if merged_links:
+                            merged_meta["call_route_links"] = merged_links
                 metadata = merged_meta
 
                 def _merge_json_col(param_val: Any, raw_old: Any, default_val: Any) -> Any:
@@ -3254,6 +3283,7 @@ class Ledger:
         expected_attempts: Optional[int] = None,
         known_attempt_ids: Optional[Sequence[str]] = None,
         autonomy_decision_ids: Optional[Sequence[str]] = None,
+        route_snapshot_ids: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         """Register or update a pending sample checkpoint before work/dispatch completes.
 
@@ -3285,6 +3315,7 @@ class Ledger:
 
         attempt_ids = sorted({str(x).strip() for x in (known_attempt_ids or ()) if str(x).strip()})
         decision_ids = sorted({str(x).strip() for x in (autonomy_decision_ids or ()) if str(x).strip()})
+        snap_ids = [str(x).strip() for x in (route_snapshot_ids or ()) if str(x).strip()]
         ck_key = f"{self.PENDING_SAMPLE_PREFIX}{task_id}"
         existing_ck = self.get_checkpoint(ck_key)
         now = utc_now_iso()
@@ -3293,6 +3324,11 @@ class Ledger:
             started_at = prev.get("started_at") or now
             merged_attempts = sorted(set(prev.get("known_attempt_ids") or ()) | set(attempt_ids))
             merged_decisions = sorted(set(prev.get("autonomy_decision_ids") or ()) | set(decision_ids))
+            merged_snaps: List[str] = []
+            for s in list(prev.get("route_snapshot_ids") or ()) + snap_ids:
+                ss = str(s).strip()
+                if ss and ss not in merged_snaps:
+                    merged_snaps.append(ss)
             eff_expected = expected_attempts if expected_attempts is not None else prev.get("expected_attempts")
             eff_host_tid = host_thread_id or prev.get("host_thread_id")
             created = False
@@ -3300,6 +3336,10 @@ class Ledger:
             started_at = now
             merged_attempts = attempt_ids
             merged_decisions = decision_ids
+            merged_snaps = []
+            for s in snap_ids:
+                if s not in merged_snaps:
+                    merged_snaps.append(s)
             eff_expected = expected_attempts
             eff_host_tid = host_thread_id
             created = True
@@ -3313,6 +3353,7 @@ class Ledger:
             "expected_attempts": eff_expected,
             "known_attempt_ids": merged_attempts,
             "autonomy_decision_ids": merged_decisions,
+            "route_snapshot_ids": merged_snaps,
             "started_at": started_at,
         }
         assert_no_secret_in_value(payload, "sample_pending.payload")
@@ -3519,6 +3560,7 @@ class Ledger:
         # Validate attempts before touching DB
         prepared_attempts: List[Dict[str, Any]] = []
         dev_entries: List[Dict[str, Any]] = []
+        call_route_links: Dict[str, str] = {}
         for idx, att in enumerate(attempts_list):
             if not isinstance(att, dict):
                 raise ValueError(f"attempts[{idx}] must be an object")
@@ -3540,6 +3582,14 @@ class Ledger:
                     dev_entries.append(
                         {"call_id": call_id, "model_id": model_id, "role": role, "reason": r_str}
                     )
+            route_snapshot_id_raw = att.get("route_snapshot_id")
+            if route_snapshot_id_raw is not None:
+                if not isinstance(route_snapshot_id_raw, str):
+                    raise ValueError(f"attempts[{idx}].route_snapshot_id must be a string")
+                rsid = route_snapshot_id_raw.strip()
+                if rsid:
+                    assert_no_secret(rsid, f"attempts[{idx}].route_snapshot_id")
+                    call_route_links[call_id] = rsid
             allowed_statuses = CALL_STATUSES
             status = str(att.get("status") or "").strip()
             if status not in allowed_statuses:
@@ -3696,8 +3746,8 @@ class Ledger:
             if existing_task is None:
                 meta_for_new = dict(metadata)
                 has_decision_snapshot = (
-                    isinstance(meta_for_new.get("decision_snapshot"), dict)
-                    and bool(meta_for_new.get("decision_snapshot"))
+                    (isinstance(meta_for_new.get("decision_snapshot"), dict) and bool(meta_for_new.get("decision_snapshot")))
+                    or (isinstance(meta_for_new.get("route_snapshots"), list) and bool(meta_for_new.get("route_snapshots")))
                 )
                 bypassed_route = not has_decision_snapshot
                 meta_for_new["bypassed_route"] = bypassed_route
@@ -3708,6 +3758,8 @@ class Ledger:
                     meta_for_new["dispatch_deviations"] = [
                         by_cid_new[c] for c in sorted(by_cid_new)
                     ]
+                if call_route_links:
+                    meta_for_new["call_route_links"] = dict(sorted(call_route_links.items()))
                 self.record_task(
                     task_id=task_id,
                     task_class=task_class,
@@ -3752,8 +3804,8 @@ class Ledger:
                     if k not in merged_meta:
                         merged_meta[k] = v
                 has_decision_snapshot = (
-                    isinstance(merged_meta.get("decision_snapshot"), dict)
-                    and bool(merged_meta.get("decision_snapshot"))
+                    (isinstance(merged_meta.get("decision_snapshot"), dict) and bool(merged_meta.get("decision_snapshot")))
+                    or (isinstance(merged_meta.get("route_snapshots"), list) and bool(merged_meta.get("route_snapshots")))
                 )
                 bypassed_route = not has_decision_snapshot
                 merged_meta["bypassed_route"] = bypassed_route
@@ -3768,6 +3820,18 @@ class Ledger:
                         merged_meta["dispatch_deviations"] = [
                             by_cid_old[c] for c in sorted(by_cid_old)
                         ]
+                if call_route_links or isinstance(existing_meta.get("call_route_links"), dict):
+                    merged_links: Dict[str, str] = {}
+                    old_links = existing_meta.get("call_route_links")
+                    if isinstance(old_links, dict):
+                        for k, v in old_links.items():
+                            ks, vs = str(k).strip(), str(v).strip()
+                            if ks and vs:
+                                merged_links[ks] = vs
+                    for k, v in call_route_links.items():
+                        merged_links[k] = v
+                    if merged_links:
+                        merged_meta["call_route_links"] = dict(sorted(merged_links.items()))
                 try:
                     existing_cands = json.loads(existing_task["candidate_models_json"]) if existing_task["candidate_models_json"] else []
                 except json.JSONDecodeError:
@@ -4026,6 +4090,7 @@ class Ledger:
                 "actual_models": [],
                 "deviations": [],
                 "deviation_count": 0,
+                "route_snapshot_count": 0,
                 "reason": "task_not_found",
             }
         try:
@@ -4034,20 +4099,35 @@ class Ledger:
                 meta = {}
         except json.JSONDecodeError:
             meta = {}
-        snap = meta.get("decision_snapshot") if isinstance(meta.get("decision_snapshot"), dict) else {}
-        recommended = (
-            snap.get("recommended_models")
-            or snap.get("selected_models")
-            or [m for _, m in (snap.get("role_assignments") or []) if m]
-        )
-        recommended = [str(m) for m in recommended if m]
-        actual = [
-            str(r[0])
-            for r in self._conn.execute(
-                "SELECT DISTINCT model_id FROM calls WHERE task_id = ? AND role != 'orchestrator' ORDER BY model_id",
-                (tid,),
-            ).fetchall()
+
+        def _extract_rec(snap_obj: Dict[str, Any]) -> List[str]:
+            rec_raw = (
+                snap_obj.get("recommended_models")
+                or snap_obj.get("selected_models")
+                or [m for _, m in (snap_obj.get("role_assignments") or []) if m]
+            )
+            return [str(m) for m in rec_raw if m]
+
+        raw_snaps = meta.get("route_snapshots")
+        snapshots: List[Dict[str, Any]] = [
+            s for s in (raw_snaps if isinstance(raw_snaps, list) else []) if isinstance(s, dict) and s
         ]
+        if not snapshots and isinstance(meta.get("decision_snapshot"), dict) and meta.get("decision_snapshot"):
+            snapshots = [meta["decision_snapshot"]]
+
+        recommended_union: List[str] = []
+        for s in snapshots:
+            for m in _extract_rec(s):
+                if m not in recommended_union:
+                    recommended_union.append(m)
+
+        call_rows = self._conn.execute(
+            "SELECT call_id, model_id FROM calls WHERE task_id = ? AND role != 'orchestrator' ORDER BY model_id, call_id",
+            (tid,),
+        ).fetchall()
+        actual = sorted({str(r["model_id"]) for r in call_rows})
+        call_links = meta.get("call_route_links") if isinstance(meta.get("call_route_links"), dict) else {}
+
         raw_devs = meta.get("dispatch_deviations")
         by_cid: Dict[str, Dict[str, Any]] = {}
         if isinstance(raw_devs, list):
@@ -4062,17 +4142,51 @@ class Ledger:
         devs = [by_cid[c] for c in sorted(by_cid)]
         matched = (
             not devs
-            and bool(recommended or actual)
-            and sorted(set(actual)) == sorted(set(recommended))
+            and bool(recommended_union or actual)
+            and sorted(set(actual)) == sorted(set(recommended_union))
         )
-        return {
+        result: Dict[str, Any] = {
             "task_id": tid,
             "matched": matched,
-            "recommended_models": recommended,
+            "recommended_models": recommended_union,
             "actual_models": actual,
             "deviations": devs,
             "deviation_count": len(devs),
+            "route_snapshot_count": len(snapshots),
         }
+        if len(snapshots) > 1 or call_links:
+            phase_alignments: List[Dict[str, Any]] = []
+            for idx, s in enumerate(snapshots):
+                sid = str(s.get("route_snapshot_id") or f"snapshot_{idx}")
+                s_rec = _extract_rec(s)
+                if sid and call_links:
+                    s_actual = sorted(
+                        {
+                            str(r["model_id"])
+                            for r in call_rows
+                            if str(call_links.get(str(r["call_id"])) or "") == sid
+                        }
+                    )
+                else:
+                    s_actual = actual
+                phase_alignments.append(
+                    {
+                        "route_snapshot_id": sid,
+                        "recommended_models": s_rec,
+                        "actual_models": s_actual,
+                        "matched": bool(s_rec or s_actual) and sorted(set(s_actual)) == sorted(set(s_rec)),
+                        "linked_by_call_id": bool(sid and call_links),
+                    }
+                )
+            result["phase_alignments"] = phase_alignments
+            if call_links:
+                unlinked_calls = [
+                    str(r["call_id"])
+                    for r in call_rows
+                    if str(r["call_id"]) not in call_links
+                ]
+                result["unlinked_call_ids"] = unlinked_calls
+        return result
 
     def build_model_funnel(
         self,
@@ -4133,20 +4247,31 @@ class Ledger:
                 excl = excl_raw if isinstance(excl_raw, dict) else {}
             except json.JSONDecodeError:
                 excl = {}
-            snap = meta.get("decision_snapshot") if isinstance(meta.get("decision_snapshot"), dict) else {}
-            if snap:
+            raw_snaps = meta.get("route_snapshots")
+            snaps: List[Dict[str, Any]] = [
+                s for s in (raw_snaps if isinstance(raw_snaps, list) else []) if isinstance(s, dict) and s
+            ]
+            if not snaps and isinstance(meta.get("decision_snapshot"), dict) and meta.get("decision_snapshot"):
+                snaps = [meta["decision_snapshot"]]
+            if snaps:
                 tasks_with_snapshot += 1
             else:
                 tasks_without_snapshot += 1
-            avail = snap.get("available_models") if isinstance(snap.get("available_models"), list) else cands
-            rec_list = (
-                snap.get("recommended_models")
-                or snap.get("selected_models")
-                or [m for _, m in (snap.get("role_assignments") or []) if m]
-            )
             cand_set = {str(m) for m in cands}
-            avail_set = {str(m) for m in avail}
-            rec_set = {str(m) for m in rec_list if m}
+            avail_set: set = set()
+            rec_set: set = set()
+            for snap in snaps:
+                s_avail = snap.get("available_models") if isinstance(snap.get("available_models"), list) else cands
+                s_rec = (
+                    snap.get("recommended_models")
+                    or snap.get("selected_models")
+                    or [m for _, m in (snap.get("role_assignments") or []) if m]
+                )
+                avail_set.update(str(m) for m in s_avail if m)
+                rec_set.update(str(m) for m in s_rec if m)
+            if not snaps:
+                avail_set = set(cand_set)
+            cand_set.update(avail_set)
 
             seen_mids = set(cand_set) | set(excl.keys()) | avail_set | rec_set
             for mid in seen_mids:
@@ -4912,7 +5037,9 @@ class Ledger:
             if meta.get("is_synthetic") or meta.get("sample_kind") in SYNTHETIC_SAMPLE_KINDS:
                 continue
             snap = meta.get("decision_snapshot")
-            if not (isinstance(snap, dict) and bool(snap)):
+            snaps = meta.get("route_snapshots")
+            has_snap = (isinstance(snap, dict) and bool(snap)) or (isinstance(snaps, list) and bool(snaps))
+            if not has_snap:
                 missing += 1
         return missing
 

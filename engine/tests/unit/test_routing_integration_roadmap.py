@@ -380,7 +380,27 @@ class TestRoutingIntegrationRoadmap(unittest.TestCase):
 
             rc_c, out_c = _run_cli(["--data-dir", str(init_dir), "route", "--compact", "--input", task_json, "--models", "a/m1,b/m2"])
             self.assertEqual(rc_c, 0, out_c)
-            self.assertEqual(len(out_c), 12)
+            expected_compact = {
+                "task_id",
+                "execution_path",
+                "execution_allowed",
+                "deliberation_level",
+                "roles",
+                "selected_models",
+                "excluded_models",
+                "warnings",
+                "reason",
+                "requires_authorization",
+                "budget_mode",
+                "scheduler_mode",
+                "coordination",
+            }
+            self.assertEqual(set(out_c.keys()), expected_compact)
+            self.assertIn("mode", out_c["coordination"])
+            self.assertNotIn("explanation", out_c)
+            self.assertNotIn("phase_plan", out_c)
+            self.assertNotIn("decision_snapshot", out_c)
+            self.assertNotIn("voi_assessment", out_c)
 
     def test_dual_track_price_origin_approval_and_stale(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1090,7 +1110,9 @@ class TestRoutingIntegrationRoadmap(unittest.TestCase):
             self.assertEqual(out_ti["telemetry_lag"]["ledger_total_events"], 2)
             self.assertEqual(out_ti["telemetry_lag"]["log_vs_ledger_lines_delta"], 2)
             self.assertFalse(any("pending import" in w for w in out_ti["warnings"]))
-            self.assertTrue(any("delta=2" in w for w in out_ti["warnings"]))
+            self.assertTrue(any("malformed" in w for w in out_ti["warnings"]))
+            self.assertFalse(any("delta=2" in w for w in out_ti["warnings"]))
+            self.assertTrue(any("delta=2" in i for i in out_ti.get("info", [])))
 
             rc_td2, out_td2 = _run_cli([
                 "--data-dir", str(data_dir),
@@ -1134,6 +1156,152 @@ class TestRoutingIntegrationRoadmap(unittest.TestCase):
                     expected_sched,
                     f"({sys_mode}, {cfg_sched}) -> {out_c}",
                 )
+
+    def test_append_only_route_snapshots_checkpoint_and_linkage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "car_data"
+            rc, init_out = _run_cli(["--data-dir", str(data_dir), "init"])
+            self.assertEqual(rc, 0, init_out)
+            db_path = data_dir / "ledger.sqlite3"
+            pol = _base_policy(
+                system_mode="assist",
+                scheduler_mode="shadow",
+                models={
+                    "vendor/a": _price(1.0, 2.0),
+                    "vendor/b": _price(1.5, 3.0),
+                },
+            )
+            (data_dir / "policies" / "active.json").write_text(json.dumps(pol, indent=2), encoding="utf-8")
+
+            # #4: route accepts sample_kind / host_thread_id / provenance, still rejects unknown typo fields.
+            bad_task = json.dumps({"task_id": "t-bad", "task_class": "research", "sample_knd": "real"})
+            rc_bad, out_bad = _run_cli(["--data-dir", str(data_dir), "route", "--input", bad_task, "--models", "vendor/a"])
+            self.assertEqual(rc_bad, 2, out_bad)
+            self.assertIn("sample_knd", str(out_bad))
+
+            # #1, #2, #3: two route --record --compact --explain calls keep BOTH snapshots and auto-open sample_pending.
+            t1_p1 = json.dumps({
+                "task_id": "t-multi-phase",
+                "task_class": "research",
+                "risk_level": "low",
+                "reversible": True,
+                "sample_kind": "real",
+                "provenance": "car_sample_record",
+                "host_thread_id": "th-multi-1",
+            })
+            rc1, out1 = _run_cli([
+                "--data-dir", str(data_dir),
+                "route", "--record", "--compact", "--explain",
+                "--input", t1_p1,
+                "--models", "vendor/a",
+            ])
+            self.assertEqual(rc1, 0, out1)
+            rs1 = out1.get("route_snapshot_id")
+            self.assertTrue(rs1)
+            self.assertEqual(out1.get("pending_checkpoint_key"), "sample_pending:t-multi-phase")
+            self.assertTrue(out1.get("pending_checkpoint_created"))
+            self.assertIn("coordination", out1)
+            self.assertIn("wait_policy", out1["coordination"])
+            self.assertIn("explanation", out1)
+            for item in out1["explanation"].get("assignments", []):
+                self.assertNotIn("options_considered", item)
+
+            rc2, out2 = _run_cli([
+                "--data-dir", str(data_dir),
+                "route", "--record", "--compact",
+                "--input", t1_p1,
+                "--models", "vendor/b",
+            ])
+            self.assertEqual(rc2, 0, out2)
+            rs2 = out2.get("route_snapshot_id")
+            self.assertTrue(rs2 and rs2 != rs1)
+            self.assertFalse(out2.get("pending_checkpoint_created"))
+            self.assertNotIn("explanation", out2)
+
+            with Ledger(db_path) as lg:
+                pending = lg.list_pending_samples()
+                self.assertEqual(len(pending), 1)
+                self.assertEqual(pending[0]["task_id"], "t-multi-phase")
+                self.assertEqual(pending[0]["host_thread_id"], "th-multi-1")
+                ck = lg.get_checkpoint("sample_pending:t-multi-phase")
+                self.assertEqual(ck["payload"]["route_snapshot_ids"], [rs1, rs2])
+                row = lg._conn.execute(
+                    "SELECT metadata_json FROM tasks WHERE task_id = 't-multi-phase'"
+                ).fetchone()
+                meta = json.loads(row["metadata_json"])
+                self.assertEqual(len(meta["route_snapshots"]), 2)
+                self.assertEqual([s["route_snapshot_id"] for s in meta["route_snapshots"]], [rs1, rs2])
+                self.assertEqual(meta["decision_snapshot"]["route_snapshot_id"], rs2)
+
+            # #5: sample record with route_snapshot_id links each call to its phase snapshot and closes pending checkpoint.
+            sample_payload = json.dumps({
+                "task": {
+                    "task_id": "t-multi-phase",
+                    "task_class": "research",
+                    "risk_level": "low",
+                    "reversible": True,
+                    "sample_kind": "real",
+                },
+                "attempts": [
+                    {"call_id": "mp-main", "role": "orchestrator", "model_id": "unknown", "status": "completed"},
+                    {"call_id": "mp-c1", "role": "researcher", "model_id": "vendor/a", "status": "completed", "route_snapshot_id": rs1},
+                    {"call_id": "mp-c2", "role": "researcher", "model_id": "vendor/b", "status": "completed", "route_snapshot_id": rs2},
+                ],
+                "outcome": {"status": "pass", "verification_type": "deterministic"},
+            })
+            rc_sr, out_sr = _run_cli([
+                "--data-dir", str(data_dir),
+                "sample", "record", "--expected-attempts", "3", "--input", sample_payload,
+            ])
+            self.assertEqual(rc_sr, 0, out_sr)
+            self.assertFalse(out_sr["bypassed_route"])
+            self.assertTrue(out_sr["pending_checkpoint_closed"])
+            align = out_sr["recommendation_alignment"]
+            self.assertEqual(align["route_snapshot_count"], 2)
+            self.assertEqual(len(align["phase_alignments"]), 2)
+            self.assertEqual(align["phase_alignments"][0]["route_snapshot_id"], rs1)
+            self.assertEqual(align["phase_alignments"][0]["actual_models"], ["vendor/a"])
+            self.assertEqual(align["phase_alignments"][1]["route_snapshot_id"], rs2)
+            self.assertEqual(align["phase_alignments"][1]["actual_models"], ["vendor/b"])
+
+            with Ledger(db_path) as lg:
+                self.assertEqual(lg.list_pending_samples(), [])
+                funnel = lg.build_model_funnel(model_ids=["vendor/a", "vendor/b"])
+                self.assertEqual(funnel["models"]["vendor/a"]["available_count"], 1)
+                self.assertEqual(funnel["models"]["vendor/b"]["available_count"], 1)
+
+            # #8: clean telemetry log (ignored non-allowlisted only, 0 malformed, 0 pending, 0 unmatched) has NO warnings, only info.
+            clean_log = Path(tmp) / "clean_telemetry.log"
+            clean_lines = [
+                json.dumps({
+                    "installation_id": "inst-c",
+                    "metrics_id": "met-c",
+                    "event_type": "Editor Event",
+                    "event_properties": {"action": "ignored"},
+                }),
+                json.dumps({
+                    "installation_id": "inst-c",
+                    "metrics_id": "met-c",
+                    "event_type": "Agent Thread Completion",
+                    "event_properties": {
+                        "thread_id": "th-multi-1",
+                        "prompt_id": "p-c1",
+                        "model": "vendor/a",
+                        "model_provider": "vendor",
+                    },
+                }),
+            ]
+            clean_log.write_text("\n".join(clean_lines) + "\n", encoding="utf-8")
+            rc_ci, out_ci = _run_cli([
+                "--data-dir", str(data_dir),
+                "telemetry", "import", "--source", str(clean_log),
+            ])
+            self.assertEqual(rc_ci, 0, out_ci)
+            self.assertEqual(out_ci["telemetry_lag"]["pending_import_events"], 0)
+            self.assertEqual(out_ci["telemetry_lag"]["log_malformed_lines"], 0)
+            self.assertEqual(out_ci["telemetry_lag"]["log_vs_ledger_lines_delta"], 1)
+            self.assertEqual(out_ci["warnings"], [])
+            self.assertTrue(any("delta=1" in i for i in out_ci.get("info", [])))
 
 
 if __name__ == "__main__":

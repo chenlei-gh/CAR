@@ -40,6 +40,7 @@ Do **not** promise or imply capabilities that this skill cannot perform in Zed:
   - Do **not** busy-poll, sleep-loop, or re-run already-dispatched work while waiting (`wait_policy: consume_returned_results_no_idle_polling`). When a parallel batch returns, consume the returned results immediately; steps that depend on other returned items (`phase_index` / `depends_on_phases`) proceed without waiting on unrelated slow items.
   - Do **not** claim the parent "continued in the background while subagents ran" after the batch already blocked, and do not build cross-turn async schedulers until Zed exposes verifiable per-item completion or wait primitives.
 - **ACP / external agents** are separate runtimes with their own model selection, authentication, tools, and permissions; never assume one is installed or authorized.
+- **Advisory skill compliance (not host-enforced):** Zed's native Agent obeys `SKILL.md` and `AGENTS.md` instructionally; `car` cannot hard-intercept native Zed model calls that bypass `car route` / `car sample record`. Verify real-session adherence using Section 6 below.
 
 ## 4. Exact-ID & Fallback Discipline
 
@@ -59,3 +60,14 @@ For dispatch labels, `> \*` chat notices (`路由决策`, optional host-supplied
 - **Project-local (shared via repo):** `<project>/.agents/skills/cost-aware-router/SKILL.md` (keep sibling `agents/` and `engine/` reachable if also installing `native-multi-agent`).
 
 See `README.md` for full setup, `car` launcher creation, initialization, verification, upgrade, and rollback steps. Opening the `cost-aware-router/` folder directly as a standalone workspace does **not** automatically register it in Zed's active skill catalog unless placed under one of the two locations above.
+
+## 6. Repeatable New-Session Acceptance Checklist
+
+Run these checks manually in a **fresh** Zed Agent session (unit/temp-ledger smoke tests alone do not prove live Zed UI adherence):
+
+1. Start a non-Fast-Path task (e.g., multi-file investigation or 2-slice edit) in a new Zed thread without mentioning routing internals.
+2. Confirm the Agent calls `list_agents_and_models` and runs `car route --record --compact` **before** dispatching any subagent (and respects `role_denylist` / `execution_allowed` / `coordination`).
+3. Run `car sample pending` mid-task (or inspect after interruption): confirm `sample_pending:<task_id>` exists with `route_snapshot_ids`.
+4. After completion, confirm `car sample record --expected-attempts N` ran cleanly (`bypassed_route: false`, `pending_checkpoint_closed: true`, and `recommendation_alignment` populated).
+5. Run `car recover` and `car telemetry import --dry-run`: confirm no new actionable `warnings` (`pending_import_events`, `malformed_lines`, `unmatched_threads_count`), noting that non-allowlisted line deltas appear under `info`.
+6. For multi-phase tasks, confirm `tasks.metadata_json.route_snapshots` retains all phase snapshots and `summarize_recommendation_alignment` returns `phase_alignments`.
