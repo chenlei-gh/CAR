@@ -90,7 +90,7 @@
 - 测试命令与实测结果（工作目录 `engine/`）：
   - `PYTHONPATH=src python3 -B -m unittest tests.unit.test_routing_integration_roadmap -v` → `Ran 9 tests` `OK`（相关方法：`test_d0_weights_tier_price_and_narrow_trim`、`test_research_parallel_mentions_and_explicit_constraints`、`test_coordination_batches_conflicts_and_determinism`）。
 - 未验证项：Zed 真实新会话中的同批 `spawn_agent` 发出时机、无轮询消费行为与压缩恢复后约束继承（需新会话宿主验收）。
-- 回退方式：代码与策略解耦，直接 `git revert <Commit 1 hash>` 即可回退本阶段全部代码/文档变更；`d0_review_trim` 只读 `task` 字段，不改账本 schema。
+- 回退方式：代码与策略解耦，直接 `git revert 03f215a0cf3b576c327478192ba0e1e91c6dd6d7` 即可回退本阶段全部代码/文档变更；`d0_review_trim` 只读 `task` 字段，不改账本 schema。
 
 ### 阶段 2 · P0：统一评价并接入正式决策
 
@@ -115,7 +115,7 @@
 - 测试命令与实测结果（工作目录 `engine/`）：
   - `PYTHONPATH=src python3 -B -m unittest tests.unit.test_routing_integration_roadmap tests.unit.test_model_intelligence` → 相关测试覆盖：`test_route_task_baseline_consumes_local_and_public_prior`、`test_qualification_parity_across_entries`、`test_dual_track_price_origin_approval_and_stale`、`test_alignment_funnel_rank_and_kind_map_cache` 及 `test_model_intelligence.py` 中既有 `test_02_explicit_min_score_excludes_unknown_score`（断言未改，全部通过）。
 - 未验证项：正式策略仍为 `observe + shadow`（未晋级 `assist`/`active`）；公开基准先验在正式库中仍为 0 条导入记录，未执行 `--online` 抓取。
-- 回退方式：`git revert <Commit 1 hash>`；新增输出键均为增量字段，`--compact` 键集合保持不变。
+- 回退方式：`git revert 03f215a0cf3b576c327478192ba0e1e91c6dd6d7`；新增输出键均为增量字段，`--compact` 键集合保持不变。
 
 ### 阶段 3 · P0：关联推荐、实调、验证与费用
 
@@ -137,7 +137,7 @@
 - 测试命令与实测结果：
   - `test_routing_integration_roadmap.py::test_alignment_funnel_rank_and_kind_map_cache` 与 `test_cli_route_readonly_and_uninit` 通过（`Ran 9 tests ... OK` 内）；全量 `Ran 301 tests` `OK`、`Ran 36 tests`（regression）`OK`。
 - 未验证项：历史 977 条未关联遥测事件仍未关联（不强行按时间或裸名绑定）；Zed 真实新会话中推荐与实调一致率未测。
-- 回退方式：`git revert <Commit 1 hash>`；`dispatch_deviations` 仅追加到 `metadata_json` 键，不改表结构，`record_task` 对未知键透明保留。
+- 回退方式：`git revert 03f215a0cf3b576c327478192ba0e1e91c6dd6d7`；`dispatch_deviations` 仅追加到 `metadata_json` 键，不改表结构，`record_task` 对未知键透明保留。
 
 ### 阶段 4 · P1：调度优化、受控探索与渐进启用
 
@@ -162,7 +162,7 @@
 - 测试命令与实测结果：
   - `test_routing_integration_roadmap.py::test_cold_start_exploration_livebench_and_refresh_counts` 与 `test_d0_weights_tier_price_and_narrow_trim` 通过；全量 unit（含 `test_model_tiers_routing.py`、`test_autonomy.py`、`test_policy.py` 等既有测试）`Ran 301 tests` `OK`。
 - 未验证项：正式库尚未导入公开基准记录，未做在线刷新；未开启 `adaptive` 真实探索（红线禁止未经晋级开启付费探索）。
-- 回退方式：`git revert <Commit 1 hash>`；默认 `cold_start_exploration_max_extra_usd=0.05` 在 `observe` 模式下无触发路径。
+- 回退方式：`git revert 03f215a0cf3b576c327478192ba0e1e91c6dd6d7`；默认 `cold_start_exploration_max_extra_usd=0.05` 在 `observe` 模式下无触发路径。
 
 ### 阶段 5 · P2：清理重复实现与发布验收
 
@@ -193,7 +193,7 @@
   - Zed 真实新会话派发验收（R43–R48 与矩阵中标注 `Zed` 的行为层）。
   - 正式策略从 `observe + shadow` 晋级到 `assist`/`active` 或 `adaptive`（需用户显式授权与对照数据门槛）。
   - 正式库在线拉取公开基准与渠道调价（需显式 `--online`，本次未执行）。
-- 回退方式：`git revert <Commit 1 hash>`（文档与测试记录如需保留可单独 revert 代码文件）。
+- 回退方式：`git revert 03f215a0cf3b576c327478192ba0e1e91c6dd6d7`（文档与测试记录如需保留可单独 revert 代码文件）。
 
 ### 既有测试断言调整清单（如实记录）
 
@@ -204,12 +204,16 @@
 
 ### 提交与部署只读核验记录
 
-- Commit 1（代码/测试/文档整合）：待填入。
-- Commit 2（部署核验记录回写）：待填入。
-- 仓库 ↔ 部署逐文件比对：待填入。
-- 部署目录全量测试：待填入。
-- 正式账本只读核验（关闭本任务 pending sample **之前**）：待填入。
-- 本任务 pending sample 关闭结果：待填入。
+- Commit 1（代码/测试/文档整合）：`03f215a0cf3b576c327478192ba0e1e91c6dd6d7`（`Unify model scoring and routing controls`，17 个文件），已推送 `origin/main`（`35e011d..03f215a  main -> main`）。推送备注：首次直连 `git push` 报 `HTTP2 framing layer` 错误，原因是 macOS 系统代理在 `127.0.0.1:7890` 而 shell 未带 `http_proxy` 环境变量；改用单次参数 `git -c http.proxy=http://127.0.0.1:7890 push origin main` 成功，未修改 git 持久配置。
+- Commit 2（部署核验记录回写）：本文件本次更新所在提交（提交消息 `Record deployment verification`，hash 以 `git log -1` 与最终任务汇报为准）。
+- 仓库 ↔ 部署逐文件比对：Commit 1 的 17 个变更文件已逐文件 `cp` 覆盖到 `/Users/chenlei/.agents/skills/cost-aware-router/<rel>`（未删除部署目录任何文件），`diff -q` 全部一致；Commit 2 后 `cp ROADMAP.md` 并对全部 17 个文件再次 `diff -q` 复核。
+- 部署目录全量测试：在 `/Users/chenlei/.agents/skills/cost-aware-router/engine` 下执行（并断言 `cost_aware_router.__file__` 来自部署目录）：unit `Ran 301 tests in 6.212s OK`，regression `Ran 36 tests in 0.052s OK`。
+- 正式账本只读核验（关闭本任务 pending sample **之前**）：核验前后 `ledger.sqlite3` 的 SHA-256 均为 `10b9e24cf1e8d39d0a560cf74c19006d5dd54c9ae1712e87392cae79d93b3f37`，行数前后均为 `tasks=16, calls=43, outcomes=16`。以下 6 条只读 CLI 全部退出码 `0`：`policy show`、`intelligence status`、`models --rank --models '<11 IDs>'`、`models --funnel --models '<11 IDs>'`、`models recommend --task-class research --role researcher --models '<11 IDs>'`、`route --input '<research/low/reversible>' --models '<11 IDs>' --compact`。
+  - `policy show`：`version=v7-autonomy-autonomous-20261230`、`system_mode=observe`、`status=active`；`tunable.scheduler_mode` 未显式设置，按 `routing.py` 默认取 `"shadow"`，正式策略有效模式保持 `observe + shadow`（未晋级）。
+  - `intelligence status`：`pending_review_price_items=[]`、`quarantined_price_items=[]`；`registered_models=23`（`local_models=12`、`reference_only_models=11`）、`channel_priced_models=10`、`reference_priced_models=23`。
+  - `models recommend`（research / researcher / 11 候选）：`requires_live_models=True`、`excluded_count=0`，顺序为 ① `非线/deepseek-v4.1-flash-1214` ② `非线/kimi-k3.2-flash` ③ `非线/minimax-m4` ④ `nonelinear/glm-5.4` ⑤ `nonelinear/qwen4-max` ⑥ `非线/gemini-helium` ⑦ `非线/grok-4.7` ⑧ `nonelinear/kimi-k3.1-pro` ⑨ `非线/gemini-4-neon` ⑩ `nonelinear/claude-fable-5.2` ⑪ `nonelinear/gpt-6.3-astra`（Gemini/Grok 正常参与排序且未被排除）。
+  - `route --compact`（research / low / reversible / D0）：`execution_path="L2"`、`execution_allowed=true`、`deliberation_level="D0"`、`roles=["researcher"]`、`selected_models=["非线/deepseek-v4.1-flash-1214"]`、`excluded_models={}`。
+- 本任务 pending sample 关闭结果：按既定顺序在本提交推送并完成样本前 SHA-256 核验之后执行关闭（唯一授权的正式库写入，目标 `task_id=car-roadmap-p0-p2-impl`，不触碰 `b15-v2.0-6`），关闭结果在最终任务汇报中给出。
 
 ## 4. 模式晋级与回退
 
