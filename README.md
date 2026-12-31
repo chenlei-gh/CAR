@@ -19,6 +19,7 @@ cost-aware-router/
 │   ├── context-management.md     # 上下文分层、结构化交接协议、会话复用与隔离规则
 │   ├── failure-recovery.md       # 失败分类诊断、单变量升级、副作用核验与局部恢复
 │   ├── multi-agent.md            # 并行工具 vs 子代理、共享资源冲突检测与证据仲裁
+│   ├── engine-operations.md      # 本地 car 引擎运维、模型情报、价格/基准刷新、漏斗、遥测与恢复细则
 │   └── zed-runtime.md            # Zed 工具接口规范、已知边界与安装位置
 ├── evaluations/
 │   ├── routing-cases.md          # R01–R42 路由行为回归测试案例
