@@ -70,6 +70,7 @@ from .ledger import (
 from .models import (
     AGENT_ROLES,
     AUTONOMY_MODES,
+    BUDGET_MODES,
     EvidenceItem,
     OUTCOME_STATUSES,
     TASK_CLASSES,
@@ -486,6 +487,11 @@ def _task_from_dict(data: Dict[str, Any]) -> TaskSpec:
         raise TaskInputError(
             f"Unknown task_class {task_class!r}. Allowed values: {', '.join(TASK_CLASSES)}."
         )
+    budget_mode = data.get("budget_mode", "controlled")
+    if not isinstance(budget_mode, str) or budget_mode not in BUDGET_MODES:
+        raise TaskInputError(
+            f"Unknown budget_mode {budget_mode!r}. Allowed values: {', '.join(BUDGET_MODES)}."
+        )
     return TaskSpec(
         task_id=task_id,
         task_class=task_class,
@@ -507,7 +513,7 @@ def _task_from_dict(data: Dict[str, Any]) -> TaskSpec:
             data.get("non_overlapping_writes"), "non_overlapping_writes", default=None
         ),
         side_effect_level=data.get("side_effect_level", "read_only"),
-        budget_mode=data.get("budget_mode", "controlled"),
+        budget_mode=budget_mode,
         task_budget_usd=data.get("task_budget_usd"),
         max_calls=data.get("max_calls"),
         max_input_tokens_per_call=data.get("max_input_tokens_per_call"),

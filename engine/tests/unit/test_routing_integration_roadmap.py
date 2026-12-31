@@ -806,6 +806,64 @@ class TestRoutingIntegrationRoadmap(unittest.TestCase):
             self.assertEqual(out_m["intelligence_pricing_injected"].get(ref_model), "reference")
             self.assertEqual(_sha256(db_path), before_sha, "read-only route must not mutate ledger")
 
+    def test_cli_route_validates_budget_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            db_path = data_dir / "ledger.sqlite3"
+            rc_init, _ = _run_cli(["--data-dir", str(data_dir), "init"])
+            self.assertEqual(rc_init, 0)
+
+            model_id = "vendor/priced-model"
+            pol = _base_policy(
+                system_mode="observe",
+                scheduler_mode="shadow",
+                models={model_id: _price(1.0, 2.0)},
+            )
+            with Ledger(db_path) as lg:
+                lg.save_policy_version(pol["version"], None, "active", pol, "budget mode validation test")
+
+            before_sha = _sha256(db_path)
+            for invalid_mode in ("soft", 123, None):
+                task_bad = json.dumps({
+                    "task_id": "invalid-budget-mode",
+                    "task_class": "research",
+                    "risk_level": "low",
+                    "reversible": True,
+                    "budget_mode": invalid_mode,
+                })
+                rc, out = _run_cli([
+                    "--data-dir", str(data_dir),
+                    "route",
+                    "--input", task_bad,
+                    "--models", model_id,
+                ])
+                self.assertEqual(rc, 2, out)
+                self.assertEqual(out.get("error"), "TaskInputError", out)
+                msg = str(out.get("message", ""))
+                self.assertIn("budget_mode", msg)
+                for allowed in ("strict", "controlled", "observe"):
+                    self.assertIn(allowed, msg)
+
+            self.assertEqual(_sha256(db_path), before_sha, "rejected route must not mutate ledger")
+
+            for valid_mode in ("observe", "controlled"):
+                task_ok = json.dumps({
+                    "task_id": f"valid-budget-{valid_mode}",
+                    "task_class": "research",
+                    "risk_level": "low",
+                    "reversible": True,
+                    "budget_mode": valid_mode,
+                })
+                rc, out = _run_cli([
+                    "--data-dir", str(data_dir),
+                    "route",
+                    "--input", task_ok,
+                    "--models", model_id,
+                ])
+                self.assertEqual(rc, 0, out)
+                self.assertEqual((out.get("budget_plan") or {}).get("budget_mode"), valid_mode)
+                self.assertEqual(out.get("selected_models"), [model_id])
+
 
 if __name__ == "__main__":
     unittest.main()
