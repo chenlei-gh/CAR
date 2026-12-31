@@ -72,6 +72,25 @@ Keep tightly coupled phases together when context-transfer overhead or risk of l
 
 **Invariant:** Execution modes only shift optimization weights. They must never bypass minimum correctness checks, safety boundaries, or required user authorization. (`economy` cannot skip necessary tests; `speed` cannot skip approvals.)
 
+**Explicit model constraints only (`metadata.model_constraints`):** Free-text mentions of a model ("what about Gemini/Grok?"), comparisons, or complaints about expensive models must **never** be turned into hard `include_only`/`exclude` filters. The engine (`resolve_model_constraints`) reads only `metadata.model_constraints`:
+- `exclude_models`: list of exact model IDs excluded everywhere (role evaluation and assignment).
+- `include_only_models`: list of exact model IDs forming the allowed set.
+- `pin_by_role`: mapping `{"<role>": ["<model_id>", ...]}` restricting a role to specific model IDs.
+
+When the user objects to cost, switch `mode` to `"economy"` and re-run routing so cost weight rises naturally — do not ban delegation or pin flagship models from conversation tone.
+
+### D0 verification vs core deliberation seats
+
+`scheduler.is_core_deliberation_role(role, deliberation_level, task)` is true only for `VERIFICATION_ROLES` when `deliberation_level` is `D1`/`D2`/`D3`, `risk_level == "high"`, or `task_class` is `arch_decision`/`high_impact_decision`/`conflict_resolution`:
+- **Core seats:** in `auto` mode use `quality` weights (`role_mode_weights_for`) and tier order `("flagship", "balanced", "fast")` (`tier_preference_for_role`), plus capability floor and `core_penalty` demotion for `utility_quality < 0.5` in `plan_assignment` (when `deliberation_level` is passed).
+- **Ordinary D0 checks / routine researchers:** do **not** inherit flagship-first preference — `VERIFICATION_ROLES` get `("balanced", "fast", "flagship")` and `researcher` gets `("fast", "balanced", "flagship")`. When `deterministic_check_sufficient` is true on a low-risk, reversible D0 task with no material uncertainty, disagreement, external research, user deliberation request, or `arch_decision`/`conflict_resolution`/`high_impact_decision` class and `independent_subtasks <= 1`, `route_task` trims optional verification roles not in `gate.recommended_roles` and records `phase_plan.d0_review_trim` (`applied`, `removed_roles`, `reason`). `score_hysteresis_margin` swap logic has been retired.
+
+### Phase coordination and waiting (`phase_plan.coordination`, `phase_index`, `depends_on_phases`)
+
+Phases carry `phase_index` and `depends_on_phases` (sequential phase indices). `build_coordination_plan` emits `phase_plan.coordination` with `mode: "zed_sync_batches"`:
+- Pass optional `metadata.work_items` (`id`, `write_paths`/`writes`, `read_paths`/`reads`, `shared_resources`/`shared`). Two items conflict on `write-write`, `write-read`, or shared `shared_resources`. `conflicts`, `parallel_safe`, `batch_of`, and `execution_batches` greedily group mutually non-conflicting items into the same batch.
+- Zed `spawn_agent` is synchronous: `session_id` is **not** a background task handle. Dispatch all mutually non-conflicting work items of the current batch (plus independent parent tool calls) in one parallel tool-call turn. When results return, consume returned results immediately (`wait_policy: "consume_returned_results_no_idle_polling"`) instead of idle-polling slow subagents; only steps that genuinely `depends_on` pending outputs wait. Do not declare overall completion until all required phase outcomes are verified. `coordination.voi_economics` copies `voi_assessment.economics` (flagged `cost_basis`/`time_basis: "estimated_not_measured"`).
+
 ## 5. Adaptive Re-Routing (Both Directions)
 
 Re-evaluate the active route only when new evidence materially changes complexity, risk, capability requirements, available tools, or remaining budget.

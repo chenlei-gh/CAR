@@ -385,6 +385,292 @@ def evaluate_candidate_qualification(
     return None
 
 
+def is_core_deliberation_role(role: str, deliberation_level: Optional[str], task: Any) -> bool:
+    """Core deliberation seats vs. ordinary D0 verification checks."""
+    return role in VERIFICATION_ROLES and (
+        deliberation_level in ("D1", "D2", "D3")
+        or _field(task, "risk_level") == "high"
+        or _field(task, "task_class") in ("arch_decision", "high_impact_decision", "conflict_resolution")
+    )
+
+
+def role_mode_weights_for(
+    role: str,
+    task: Any,
+    deliberation_level: Optional[str],
+    tunable: Mapping[str, Any],
+) -> Dict[str, float]:
+    mode = _field(task, "mode", "auto") or "auto"
+    weights = tunable.get("mode_weights", {}) or {}
+    if mode == "auto" and is_core_deliberation_role(role, deliberation_level, task):
+        return weights.get("quality", {"cost": 0.1, "latency": 0.05, "violation": 0.6})
+    return weights.get(mode, {"cost": 0.35, "latency": 0.15, "violation": 0.5})
+
+
+def tier_preference_for_role(role: str, deliberation_level: Optional[str], task: Any) -> Tuple[str, ...]:
+    if is_core_deliberation_role(role, deliberation_level, task):
+        return ("flagship", "balanced", "fast")
+    if role in VERIFICATION_ROLES:
+        return ("balanced", "fast", "flagship")
+    if role == "researcher":
+        return ("fast", "balanced", "flagship")
+    if (
+        _field(task, "risk_level") == "high"
+        or not _field(task, "reversible", True)
+        or _field(task, "task_class") in ("complex_bugfix", "refactor_large", "high_impact_decision", "arch_decision")
+    ):
+        return ("flagship", "balanced", "fast")
+    return ("balanced", "fast", "flagship")
+
+
+def resolve_model_constraints(task: Any) -> Dict[str, Any]:
+    """Read explicit metadata.model_constraints only; free-text mentions never constrain models."""
+    meta = _field(task, "metadata", None)
+    raw = meta.get("model_constraints") if isinstance(meta, Mapping) else None
+    if not isinstance(raw, Mapping):
+        raw = {}
+
+    def _ids(val: Any) -> set:
+        if isinstance(val, str):
+            return {val.strip()} if val.strip() else set()
+        if isinstance(val, (list, tuple, set)):
+            return {str(v).strip() for v in val if str(v).strip()}
+        return set()
+
+    include_only: Optional[set] = None
+    if "include_only_models" in raw and isinstance(raw.get("include_only_models"), (list, tuple, set)):
+        include_only = _ids(raw.get("include_only_models"))
+
+    pin_by_role: Dict[str, set] = {}
+    raw_pin = raw.get("pin_by_role")
+    if isinstance(raw_pin, Mapping):
+        for role_key, val in raw_pin.items():
+            pin_by_role[str(role_key)] = _ids(val)
+
+    return {
+        "exclude_models": _ids(raw.get("exclude_models")),
+        "include_only_models": include_only,
+        "pin_by_role": pin_by_role,
+        "warnings": [],
+    }
+
+
+def has_trusted_strict_price(entry: Any) -> bool:
+    """Strict budget accepts policy/channel prices, never reference-only, unknown, or stale prices."""
+    if not isinstance(entry, Mapping):
+        return False
+    if entry.get("input_per_1m_usd") is None or entry.get("output_per_1m_usd") is None:
+        return False
+    if entry.get("price_origin", "policy") in ("reference", "unknown"):
+        return False
+    if entry.get("is_stale", False):
+        return False
+    return True
+
+
+def _build_tier_lookup(tunable: Mapping[str, Any]) -> Tuple[Dict[str, str], bool]:
+    raw = tunable.get("model_tiers") if isinstance(tunable, Mapping) else None
+    if not isinstance(raw, Mapping):
+        return {}, False
+    index: Dict[str, str] = {}
+    for tier in ("flagship", "balanced", "fast"):
+        entries = raw.get(tier)
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if isinstance(item, str) and item.strip():
+                index[item.strip()] = tier
+    return index, bool(index)
+
+
+def _unknown_cost_fallback_usd(
+    candidates: Sequence[str],
+    profiles: Mapping[str, Any],
+    pricing: Mapping[str, Any],
+    task: Any,
+    tunable: Mapping[str, Any],
+) -> float:
+    priors: List[float] = []
+    empirical: List[float] = []
+    for mid in candidates:
+        prof = profiles.get(mid)
+        if isinstance(prof, Mapping):
+            val = _non_negative_float(prof.get("avg_cost_usd"), None)
+            if val is not None:
+                empirical.append(val)
+        pv = _estimate_pricing_prior_usd(pricing, mid, task)
+        if pv is not None:
+            priors.append(pv)
+    known = empirical or priors
+    if known:
+        ordered = sorted(known)
+        med = percentile(ordered, 50.0)
+        if med is not None:
+            return float(med)
+    fallback = _non_negative_float(tunable.get("unknown_cost_penalty_usd"), None)
+    return float(fallback) if fallback is not None else DEFAULT_UNKNOWN_COST_PENALTY_USD
+
+
+def evaluate_role_candidates(
+    role: str,
+    candidates: Sequence[str],
+    profiles: Mapping[str, Any],
+    task: Any,
+    policy: Mapping[str, Any],
+    deliberation_level: Optional[str] = None,
+    kind_map: Optional[Mapping[str, str]] = None,
+    intelligence_signals: Optional[Mapping[str, Any]] = None,
+    enforce_uncalibrated_on_strict: bool = True,
+    tie_seed: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Single source of truth for per-role hard qualification and baseline utility scoring."""
+    tunable = policy.get("tunable", {}) if isinstance(policy, Mapping) else {}
+    pricing = policy.get("pricing", {}) if isinstance(policy, Mapping) else {}
+    pricing_models = pricing.get("models", {}) if isinstance(pricing, Mapping) else {}
+    if not isinstance(pricing_models, Mapping):
+        pricing_models = {}
+    role_denylist = build_role_denylist(tunable)
+    constraints = resolve_model_constraints(task)
+
+    task_class = str(_field(task, "task_class", "") or "")
+    task_id = str(_field(task, "task_id", "") or "")
+    risk_level = str(_field(task, "risk_level", "low") or "low")
+    reversible_raw = _field(task, "reversible", True)
+    reversible = True if reversible_raw is None else bool(reversible_raw)
+    strict_risk = risk_level == "high" or not reversible
+    strict_context = "high_risk" if risk_level == "high" else "irreversible"
+    budget_strict = _field(task, "budget_mode", "controlled") == "strict"
+    shrink_k = _non_negative_float(tunable.get("small_sample_shrink_strength"), DEFAULT_SHRINK_STRENGTH)
+    if shrink_k is None:
+        shrink_k = DEFAULT_SHRINK_STRENGTH
+
+    is_core = is_core_deliberation_role(role, deliberation_level, task)
+    rw = role_mode_weights_for(role, task, deliberation_level, tunable)
+    tier_order = tier_preference_for_role(role, deliberation_level, task)
+    tier_rank_map = {t: i for i, t in enumerate(tier_order)}
+    tier_index, has_tiers = _build_tier_lookup(tunable)
+
+    unknown_cost_fallback = _unknown_cost_fallback_usd(candidates, profiles, pricing, task, tunable)
+    seed_part = tie_seed if tie_seed is not None else task_id
+
+    excluded: Dict[str, str] = {}
+    global_excluded: Dict[str, str] = {}
+    items: Dict[str, Dict[str, Any]] = {}
+    role_denied: List[str] = []
+
+    for mid in candidates:
+        mid = str(mid)
+        if mid in constraints["exclude_models"] or (
+            constraints["include_only_models"] is not None and mid not in constraints["include_only_models"]
+        ):
+            excluded[mid] = "explicit_model_constraint_excluded"
+            global_excluded[mid] = "explicit_model_constraint_excluded"
+            continue
+        if role in role_denylist.get(mid, ()):
+            excluded[mid] = f"role_denied:{role}"
+            role_denied.append(mid)
+            continue
+
+        prof = profiles.get(mid)
+        q = _resolve_quality(prof, task_class, role, strict_risk, shrink_k)
+        lat = _resolve_latency(prof, task_class, role)
+        drift_flag = bool(q["drift_detected"] or (isinstance(prof, Mapping) and prof.get("drift_detected")))
+        reason = evaluate_candidate_qualification(
+            latency_health=lat["health"],
+            drift_detected=drift_flag,
+            uncalibrated=bool(q["uncalibrated"]),
+            strict=strict_risk,
+            strict_context=strict_context,
+            enforce_uncalibrated_on_strict=enforce_uncalibrated_on_strict,
+        )
+        if reason is not None:
+            excluded[mid] = reason
+            global_excluded[mid] = reason
+            continue
+
+        if budget_strict and not has_trusted_strict_price(pricing_models.get(mid)):
+            excluded[mid] = "no_trusted_price_for_strict_budget"
+            global_excluded[mid] = "no_trusted_price_for_strict_budget"
+            continue
+        if kind_map is not None and kind_map.get(mid) == "reference_only":
+            excluded[mid] = "reference_only_not_local"
+            global_excluded[mid] = "reference_only_not_local"
+            continue
+
+        pinned = constraints["pin_by_role"].get(role)
+        if pinned and mid not in pinned:
+            excluded[mid] = "not_pinned_for_role"
+            continue
+
+        local_cal = (not q["uncalibrated"]) and (
+            lookup_calibrated_score(prof if isinstance(prof, dict) else dict(prof) if isinstance(prof, Mapping) else None,
+                                    task_class=task_class, role=role, conservative=strict_risk) is not None
+        )
+        sig = (intelligence_signals or {}).get(mid, {}) if isinstance(intelligence_signals, Mapping) else {}
+        fused = sig.get("fused_score") if isinstance(sig, Mapping) else None
+        if fused is not None and not isinstance(fused, (int, float)):
+            fused = None
+        utility_quality = float(q["raw_score"]) if (local_cal and q["samples"] <= 0) else float(q["shrunk_score"])
+        if not local_cal and q["samples"] <= 0 and fused is not None:
+            utility_quality = float(fused) / 100.0
+        has_quality_evidence = bool(local_cal or fused is not None)
+
+        prior_usd = _estimate_pricing_prior_usd(pricing, mid, task)
+        cost_info = _resolve_cost(prof, unknown_cost_fallback, prior_usd)
+        cost = float(cost_info["usd"])
+        violation = float(prof.get("protocol_violation_rate") or 0.0) if isinstance(prof, Mapping) else 0.0
+        lat_ms = lat["ms"]
+        utility = (
+            utility_quality
+            - float(rw.get("cost", 0.35)) * cost
+            - float(rw.get("violation", 0.5)) * violation
+            - float(rw.get("latency", 0.15)) * ((lat_ms or 0.0) / 60000.0)
+        )
+        tier_name = tier_index.get(mid, "unassigned")
+        tier_rank = tier_rank_map.get(tier_name, 3) if has_tiers else 0
+        demoted = 1 if (is_core and has_quality_evidence and utility_quality < 0.5) else 0
+        tie_hash = _stable_hash(seed_part, task_id, role, mid)
+
+        if is_core:
+            sort_key: Tuple[Any, ...] = (demoted, tier_rank, -round(utility, 9), tie_hash, mid)
+        else:
+            sort_key = (
+                0 if has_quality_evidence else 1,
+                -round(utility, 9) if has_quality_evidence else tier_rank,
+                tier_rank if has_quality_evidence else -round(utility, 9),
+                tie_hash,
+                mid,
+            )
+
+        items[mid] = {
+            "model_id": mid,
+            "quality": q,
+            "utility_quality": utility_quality,
+            "has_quality_evidence": has_quality_evidence,
+            "cost": cost_info,
+            "latency": lat,
+            "violation": violation,
+            "tier_name": tier_name,
+            "tier_rank": tier_rank,
+            "demoted": demoted,
+            "utility": utility,
+            "sort_key": sort_key,
+            "cal_status": "calibrated" if has_quality_evidence else "uncalibrated",
+            "ess": q["samples"],
+        }
+
+    eligible = sorted(items.keys(), key=lambda m: items[m]["sort_key"])
+    return {
+        "role": role,
+        "is_core": is_core,
+        "eligible": eligible,
+        "excluded": excluded,
+        "items": items,
+        "role_denied": role_denied,
+        "global_excluded": global_excluded,
+    }
+
+
 def _resolve_cost(
     profile: Any,
     fallback_usd: float,
@@ -499,14 +785,24 @@ def _optimize(
     seed: int,
     task_id: str,
     warnings: List[str],
+    core_penalty: Optional[Mapping[int, Mapping[str, float]]] = None,
 ) -> Dict[str, Any]:
+    core_penalty = core_penalty or {}
+
+    def _cp(role_idx: int, model_id: str) -> float:
+        return float(core_penalty.get(role_idx, {}).get(model_id, 0.0))
+
+    def _cp_sum(choices: Any) -> float:
+        return sum(_cp(ri, m) for ri, m in choices)
+
     beam_width = max(1, int(tunable.get("scheduler_beam_width", DEFAULT_BEAM_WIDTH)))
     max_enum_roles = max(1, int(tunable.get("scheduler_max_parallel_enumeration_roles", DEFAULT_PARALLEL_ENUM_ROLES)))
     max_cand = max(1, int(tunable.get("scheduler_max_parallel_candidates_per_role", DEFAULT_PARALLEL_CANDIDATES_PER_ROLE)))
     max_combos = max(1, int(tunable.get("scheduler_max_parallel_combinations", DEFAULT_PARALLEL_COMBINATIONS)))
 
-    def _model_sort_key(role_idx: int, model_id: str) -> Tuple[float, float, str]:
+    def _model_sort_key(role_idx: int, model_id: str) -> Tuple[float, float, float, str]:
         return (
+            _cp(role_idx, model_id),
             -round(role_terms[role_idx][model_id], 9),
             -round(quality_eff[role_idx][model_id], 9),
             _stable_hash(seed, task_id, roles[role_idx], model_id),
@@ -563,6 +859,7 @@ def _optimize(
                     f"({max_combos} combinations); truncated deterministically."
                 )
             combos.sort(key=lambda o: (
+                _cp_sum(o["choices"]),
                 -round(o["role_term"] - lat_w * _slo_penalty(o["latency_ms"], slo_seconds), 9),
                 -round(o["quality_sum"], 9),
                 round(o["latency_ms"], 6),
@@ -584,6 +881,7 @@ def _optimize(
                     _slo_penalty(new_makespan, slo_seconds) - _slo_penalty(makespan, slo_seconds)
                 )
                 key = (
+                    _cp(ri, m),
                     -round(incremental, 9),
                     -round(quality_eff[ri][m], 9),
                     _stable_hash(seed, task_id, roles[ri], m),
@@ -627,6 +925,7 @@ def _optimize(
                     "latency_ms": latency,
                 })
         expanded.sort(key=lambda p: (
+            _cp_sum(p["choices"].items()),
             -round(p["role_terms"] - lat_w * _slo_penalty(p["latency_ms"], slo_seconds), 9),
             -round(p["quality_sum"], 9),
             _combo_hash(seed, task_id, sorted(p["choices"].items())),
@@ -650,6 +949,7 @@ def _optimize(
         objective = partial["role_terms"] - lat_w * penalty
         collisions = _family_collisions(choices)
         key = (
+            _cp_sum(choices.items()),
             -round(objective, 9),
             -round(partial["quality_sum"], 9),
             collisions,
@@ -679,6 +979,9 @@ def plan_assignment(
     task: Any,
     policy: Mapping[str, Any],
     rng_seed: Optional[int] = None,
+    kind_map: Optional[Mapping[str, str]] = None,
+    intelligence_signals: Optional[Mapping[str, Any]] = None,
+    deliberation_level: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Plan model assignments per role. Pure function; returns a JSON dict."""
     roles_list = [str(r) for r in (roles or [])]
@@ -805,6 +1108,28 @@ def plan_assignment(
         )
 
     # Build base per (role, model) records.
+    role_denylist = build_role_denylist(tunable)
+    constraints = resolve_model_constraints(task)
+    pricing_models = pricing.get("models", {}) if isinstance(pricing, Mapping) else {}
+    if not isinstance(pricing_models, Mapping):
+        pricing_models = {}
+    budget_strict = _field(task, "budget_mode", "controlled") == "strict"
+
+    def _default_extra_exclusion(mid: str, role: str) -> Optional[str]:
+        if mid in constraints["exclude_models"] or (
+            constraints["include_only_models"] is not None and mid not in constraints["include_only_models"]
+        ):
+            return "explicit_model_constraint_excluded"
+        if budget_strict and not has_trusted_strict_price(pricing_models.get(mid)):
+            return "no_trusted_price_for_strict_budget"
+        if kind_map is not None and kind_map.get(mid) == "reference_only":
+            return "reference_only_not_local"
+        return None
+
+    use_role_eval = deliberation_level is not None
+    role_evals: Dict[int, Dict[str, Any]] = {}
+    core_penalty: Optional[Dict[int, Dict[str, float]]] = {} if use_role_eval else None
+
     records_by_role: Dict[int, Dict[str, Dict[str, Any]]] = {}
     excluded_by_role: Dict[int, Dict[str, str]] = {}
     eligible_by_role: Dict[int, List[str]] = {}
@@ -812,6 +1137,22 @@ def plan_assignment(
     for ri, role in enumerate(roles_list):
         records_by_role[ri] = {}
         excluded_by_role[ri] = {}
+        ev: Optional[Dict[str, Any]] = None
+        if use_role_eval:
+            ev = evaluate_role_candidates(
+                role,
+                candidates_list,
+                profiles_map,
+                task,
+                policy,
+                deliberation_level=deliberation_level,
+                kind_map=kind_map,
+                intelligence_signals=intelligence_signals,
+                enforce_uncalibrated_on_strict=(not is_core_deliberation_role(role, deliberation_level, task)),
+                tie_seed=_resolve_seed(task, rng_seed),
+            )
+            role_evals[ri] = ev
+
         for model_id in candidates_list:
             prof = profiles_map.get(model_id)
             quality = _resolve_quality(
@@ -848,18 +1189,25 @@ def plan_assignment(
                 "risk_raw": risk_raw,
             }
 
-            role_denylist = build_role_denylist(tunable)
-            if role in role_denylist.get(model_id, ()):
-                reason = f"role_denied:{role}"
+            if ev is not None:
+                reason = ev["excluded"].get(model_id)
+                item = ev["items"].get(model_id)
+                if item is not None:
+                    records_by_role[ri][model_id]["utility_quality"] = item["utility_quality"]
             else:
-                reason = evaluate_candidate_qualification(
-                    latency_health=latency["health"],
-                    drift_detected=bool(quality["drift_detected"]),
-                    uncalibrated=bool(quality["uncalibrated"]),
-                    strict=strict,
-                    strict_context=strict_context,
-                    enforce_uncalibrated_on_strict=True,
-                )
+                if role in role_denylist.get(model_id, ()):
+                    reason = f"role_denied:{role}"
+                else:
+                    reason = evaluate_candidate_qualification(
+                        latency_health=latency["health"],
+                        drift_detected=bool(quality["drift_detected"]),
+                        uncalibrated=bool(quality["uncalibrated"]),
+                        strict=strict,
+                        strict_context=strict_context,
+                        enforce_uncalibrated_on_strict=True,
+                    )
+                    if reason is None:
+                        reason = _default_extra_exclusion(model_id, role)
             if reason is not None:
                 excluded_by_role[ri][model_id] = reason
                 records_by_role[ri][model_id]["excluded_reason"] = reason
@@ -931,11 +1279,23 @@ def plan_assignment(
         quality_eff[ri] = {}
         unknown_cost_warned = False
         uncalibrated_warned = False
+        rw_eff = (
+            role_mode_weights_for(roles_list[ri], task, deliberation_level, tunable)
+            if use_role_eval
+            else mode_weights
+        )
+        rw_cost_w = float(rw_eff.get("cost", cost_w))
+        rw_viol_w = float(rw_eff.get("violation", viol_w))
         for m in elig:
             rec = records_by_role[ri][m]
             q = rec["quality"]
             lat = rec["latency"]
-            base_quality = ts_samples[m] if is_exploration else q["shrunk_score"]
+            if is_exploration:
+                base_quality = ts_samples[m]
+            elif use_role_eval:
+                base_quality = rec.get("utility_quality", q["shrunk_score"])
+            else:
+                base_quality = q["shrunk_score"]
             q_effective = float(base_quality) * float(lat["health_factor"])
             quality_eff[ri][m] = q_effective
             rec["quality"]["effective_score"] = q_effective
@@ -948,9 +1308,12 @@ def plan_assignment(
             rec["risk_normalized"] = risk_norm
             role_terms[ri][m] = (
                 quality_w * q_effective
-                - cost_w * cost_norm
-                - viol_w * risk_norm
+                - rw_cost_w * cost_norm
+                - rw_viol_w * risk_norm
             )
+            if use_role_eval and core_penalty is not None and role_evals[ri]["is_core"]:
+                item = role_evals[ri]["items"][m]
+                core_penalty.setdefault(ri, {})[m] = 1000.0 * float(item["demoted"]) + float(item["tier_rank"])
             rec["role_term"] = role_terms[ri][m]
             rec["latency_ms"] = float(lat["ms"])
             if rec["cost"]["unknown"] and not unknown_cost_warned:
@@ -987,6 +1350,7 @@ def plan_assignment(
             seed=seed,
             task_id=task_id,
             warnings=warnings,
+            core_penalty=core_penalty,
         )
     else:
         choice_info = {

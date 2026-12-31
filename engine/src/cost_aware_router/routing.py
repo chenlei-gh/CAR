@@ -18,7 +18,7 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 import random
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .autonomy import decide_autonomy_for_task
 from .budget import evaluate_call_budget
@@ -38,7 +38,12 @@ from .scheduler import (
     _resolve_latency,
     _stable_hash,
     evaluate_candidate_qualification,
+    evaluate_role_candidates,
+    has_trusted_strict_price,
+    is_core_deliberation_role,
     plan_assignment,
+    resolve_model_constraints,
+    role_mode_weights_for,
 )
 
 
@@ -166,6 +171,35 @@ def route_task(
     phase_plan["write_role_gate"] = gate_info
     warnings.extend(gate_warnings)
 
+    d0_trim_applied = (
+        gate.deliberation_level == "D0"
+        and task.risk_level == "low"
+        and task.reversible
+        and task.deterministic_check_sufficient is True
+        and task.independent_subtasks <= 1
+        and not task.material_uncertainty
+        and not task.existing_disagreement
+        and not task.requires_external_research
+        and not task.user_requested_deliberation
+        and task.task_class not in ("arch_decision", "conflict_resolution", "high_impact_decision")
+    )
+    d0_removed_roles = (
+        [r for r in roles if r in VERIFICATION_ROLES and r not in gate.recommended_roles]
+        if d0_trim_applied
+        else []
+    )
+    if d0_removed_roles:
+        roles = [r for r in roles if r not in d0_removed_roles]
+    phase_plan["d0_review_trim"] = {
+        "applied": bool(d0_removed_roles),
+        "removed_roles": d0_removed_roles,
+        "reason": (
+            "D0 low-risk reversible deterministic-check-sufficient: optional verification seats trimmed"
+            if d0_removed_roles
+            else "not_applicable_or_explicitly_recommended"
+        ),
+    }
+
     if len(roles) > max_calls:
         warnings.append(
             f"Planned {len(roles)} subagent calls exceed max_calls={max_calls}; required roles are not cut "
@@ -206,10 +240,48 @@ def route_task(
     active = scheduler_mode == "active" and use_profiles
     run_scheduler = scheduler_mode != "off" and (active or include_scheduler is not False)
     scheduler_blocked = False
-    observed = {}
+    observed: Dict[str, Any] = {}
+    effective_policy: Dict[str, Any] = policy
+    intel_kind_map: Optional[Dict[str, str]] = None
+    intel_signals: Dict[str, Dict[str, Any]] = {}
+
+    if ledger is not None and (roles or candidates):
+        try:
+            store = ledger.intelligence()
+            tstat = store.tables_status()
+            if tstat.get("model_registry"):
+                intel_kind_map = store._model_kind_map()
+            if tstat.get("model_price_versions"):
+                from .intelligence import merge_policy_only_pricing
+
+                resolved_map = store.resolve_route_pricing(candidates, policy=policy)
+                effective_policy = merge_policy_only_pricing(policy, resolved_map)
+                pricing = effective_policy.get("pricing", pricing)
+            if tstat.get("model_benchmark_records"):
+                prior_strength = float(tunable.get("intelligence_prior_strength", 15.0))
+                first_role = roles[0] if roles else None
+                for mid in candidates:
+                    bprof = store.build_model_profile(
+                        mid,
+                        task_class=task.task_class,
+                        role=first_role,
+                        prior_strength=prior_strength,
+                        policy=effective_policy,
+                        _kind_map=intel_kind_map,
+                    )
+                    fused = bprof.get("fusion", {}).get("fused_score")
+                    prior_score = bprof.get("benchmarks", {}).get("prior_score")
+                    if fused is not None:
+                        intel_signals[mid] = {"fused_score": fused, "prior_score": prior_score}
+        except Exception:
+            effective_policy = policy
+            intel_kind_map = None
+            intel_signals = {}
+
     if roles and candidates:
         if capability_profiles is not None:
             observed = capability_profiles
+            profiles = observed if isinstance(observed, dict) else {}
         elif ledger is not None and (use_profiles or run_scheduler):
             observed = build_capability_profiles(
                 ledger=ledger,
@@ -219,17 +291,20 @@ def route_task(
                 drift_drop_threshold=float(tunable.get("drift_drop_threshold", 0.25)),
                 include_observations=run_scheduler,
             )
-        if use_profiles:
-            profiles = observed
+            profiles = observed if (use_profiles and isinstance(observed, dict)) else {}
+        else:
+            profiles = {}
 
         selected, slot_models, excluded, probs, is_exploration, model_warnings = _select_models_with_slots(
             roles=roles,
             candidates=candidates,
             profiles=profiles,
             task=task,
-            policy=policy,
+            policy=effective_policy,
             rng_seed=rng_seed,
             deliberation_level=gate.deliberation_level,
+            kind_map=intel_kind_map,
+            intelligence_signals=intel_signals,
         )
         if run_scheduler:
             groups = []
@@ -239,8 +314,12 @@ def route_task(
                 if phase["parallel"]:
                     groups.append(list(range(offset, end)))
                 offset = end
-            planned_task = replace(task, metadata={"parallel_groups": groups})
-            plan = plan_assignment(roles, candidates, observed, planned_task, policy, rng_seed)
+            planned_task = replace(task, metadata={**(task.metadata or {}), "parallel_groups": groups})
+            plan = plan_assignment(
+                roles, candidates, observed, planned_task, effective_policy, rng_seed,
+                kind_map=intel_kind_map, intelligence_signals=intel_signals,
+                deliberation_level=gate.deliberation_level,
+            )
             proposed = plan["selected_models"]
             plan.update(mode="active" if active else "shadow", advisory_only=True,
                         baseline_models=selected, changed=proposed != selected)
@@ -263,10 +342,11 @@ def route_task(
     voi_assessment = evaluate_collaboration_voi(
         task,
         profiles=profiles,
-        policy=policy,
+        policy=effective_policy,
         candidate_models=[c for c in candidates if c not in excluded],
         effective_max_calls=max_calls,
     )
+    phase_plan["coordination"] = build_coordination_plan(task, roles, phases, voi_assessment)
 
     # Step 6: Budget pre-flight note (honest about Zed native boundary)
     budget_plan: Dict[str, Any] = {
@@ -394,6 +474,10 @@ def route_task(
 
     execution_allowed = True
     proposed_models: List[str] = list(selected)
+    if not proposed_models and task.budget_mode == "strict":
+        price_gated = [m for m in candidates if excluded.get(m) == "no_trusted_price_for_strict_budget"]
+        if price_gated:
+            proposed_models = list(dict.fromkeys(price_gated))
     if task.budget_mode == "strict" and budget_plan.get("strict_preflight_allowed") is False:
         execution_allowed = False
         execution_path = "blocked"
@@ -427,6 +511,8 @@ def route_task(
         "capability_profiles": observed if run_scheduler else profiles,
         "role_assignments": [[r, m] for r, m in zip(roles, slot_models)],
         "autonomy": gate.to_dict(),
+        "selected_models": list(selected),
+        "recommended_models": list(proposed_models),
     }
 
     return RoutingDecision(
@@ -638,12 +724,15 @@ def build_phases(roles: List[str], max_conc: int, worker_role: Optional[str] = N
         parallel = key == "work"
         for start in range(0, len(bucket), max(1, max_conc)):
             chunk = bucket[start:start + max(1, max_conc)]
+            idx = len(phases)
             phases.append({
                 "phase": names[key],
                 "roles": list(chunk),
                 "count": len(chunk),
                 "parallel": parallel and len(chunk) > 1,
                 "read_only": all(r != WRITE_ROLE for r in chunk),
+                "phase_index": idx,
+                "depends_on_phases": list(range(idx)),
             })
             flat.extend(chunk)
     return flat, phases
@@ -860,59 +949,87 @@ def _build_tier_index(tunable: Dict[str, Any]) -> Tuple[Dict[str, str], bool]:
     return index, bool(index)
 
 
-def _is_core_deliberation_role(role: str, deliberation_level: str, task: TaskSpec) -> bool:
-    return role in VERIFICATION_ROLES and (
-        deliberation_level in ("D1", "D2", "D3")
-        or task.risk_level == "high"
-        or task.task_class in ("arch_decision", "high_impact_decision", "conflict_resolution")
-    )
-
-
-def _tier_preference_for_role(role: str, deliberation_level: str, task: TaskSpec) -> Tuple[str, ...]:
-    """Determine capability-tier preference order for a given role."""
-    if _is_core_deliberation_role(role, deliberation_level, task) or role in VERIFICATION_ROLES:
-        return ("flagship", "balanced", "fast")
-    if role == "researcher":
-        return ("fast", "balanced", "flagship")
-    if task.risk_level == "high" or not task.reversible or task.task_class in _HIGH_CAPABILITY_EXECUTOR_CLASSES:
-        return ("flagship", "balanced", "fast")
-    return ("balanced", "fast", "flagship")
-
-
 def _role_mode_weights(
     role: str,
     task: TaskSpec,
     deliberation_level: str,
     tunable: Dict[str, Any],
 ) -> Dict[str, float]:
-    """Use quality-oriented weights for D2/D3 and verification roles under auto mode."""
-    all_weights = tunable.get("mode_weights", {})
-    if task.mode == "auto" and (
-        deliberation_level in ("D2", "D3") or role in VERIFICATION_ROLES
-    ):
-        return all_weights.get("quality", {"cost": 0.1, "latency": 0.05, "violation": 0.6})
-    return all_weights.get(task.mode, {"cost": 0.35, "latency": 0.15, "violation": 0.5})
+    """Use quality-oriented weights for core deliberation roles under auto mode."""
+    return role_mode_weights_for(role, task, deliberation_level, tunable)
 
 
-def _select_models_for_roles(
-    roles: List[str],
-    candidates: List[str],
-    profiles: Dict[str, Dict[str, Any]],
+def build_coordination_plan(
     task: TaskSpec,
-    policy: Dict[str, Any],
-    rng_seed: Optional[int],
-    deliberation_level: str = "D0",
-) -> Tuple[List[str], Dict[str, str], Dict[str, float], bool, List[str]]:
-    selected, _slots, excluded, probs, is_exploration, warnings = _select_models_with_slots(
-        roles=roles,
-        candidates=candidates,
-        profiles=profiles,
-        task=task,
-        policy=policy,
-        rng_seed=rng_seed,
-        deliberation_level=deliberation_level,
-    )
-    return selected, excluded, probs, is_exploration, warnings
+    roles: List[str],
+    phases: List[Dict[str, Any]],
+    voi_assessment: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Build Zed synchronous-batch coordination metadata and work-item conflict batches."""
+    meta = task.metadata if isinstance(task.metadata, dict) else {}
+    raw_items = meta.get("work_items")
+    items: List[Dict[str, Any]] = []
+    if isinstance(raw_items, list):
+        for idx, raw in enumerate(raw_items):
+            if not isinstance(raw, Mapping):
+                continue
+            wid = str(raw.get("id") or raw.get("work_item_id") or f"item-{idx}")
+
+            def _as_set(val: Any) -> set:
+                if isinstance(val, str):
+                    return {val} if val else set()
+                if isinstance(val, (list, tuple, set)):
+                    return {str(v) for v in val if str(v)}
+                return set()
+
+            writes = _as_set(raw.get("write_paths") if "write_paths" in raw else raw.get("writes"))
+            reads = _as_set(raw.get("read_paths") if "read_paths" in raw else raw.get("reads"))
+            shared = _as_set(raw.get("shared_resources") if "shared_resources" in raw else raw.get("shared"))
+            items.append({"id": wid, "w": writes, "r": reads, "s": shared})
+
+    conflicts: List[List[str]] = []
+    for i in range(len(items)):
+        for j in range(i + 1, len(items)):
+            a, b = items[i], items[j]
+            if (a["w"] & (b["w"] | b["r"])) or (b["w"] & a["r"]) or (a["s"] & b["s"]):
+                conflicts.append([a["id"], b["id"]])
+
+    conflict_sets = {frozenset(c) for c in conflicts}
+    batches: List[List[str]] = []
+    batch_of: Dict[str, int] = {}
+    for it in items:
+        wid = it["id"]
+        placed = False
+        for b_idx, members in enumerate(batches):
+            has_conflict = any(frozenset((wid, m)) in conflict_sets for m in members)
+            if not has_conflict:
+                members.append(wid)
+                batch_of[wid] = b_idx
+                placed = True
+                break
+        if not placed:
+            batch_of[wid] = len(batches)
+            batches.append([wid])
+
+    # Ensure batch_of is derived from actual batch index (handles overlapping ids deterministically).
+    batch_of = {}
+    for b_idx, members in enumerate(batches):
+        for wid in members:
+            batch_of.setdefault(wid, b_idx)
+    execution_batches = [list(b) for b in batches]
+
+    return {
+        "mode": "zed_sync_batches",
+        "parallel_safe": not conflicts,
+        "conflicts": conflicts,
+        "batch_of": batch_of,
+        "execution_batches": execution_batches,
+        "work_item_count": len(items),
+        "wait_policy": "consume_returned_results_no_idle_polling",
+        "session_id_note": "session_id is not a background task handle; follow-up in same session is synchronous",
+        "voi_economics": voi_assessment.get("economics", {}),
+    }
+
 
 
 def _select_models_with_slots(
@@ -923,44 +1040,55 @@ def _select_models_with_slots(
     policy: Dict[str, Any],
     rng_seed: Optional[int],
     deliberation_level: str = "D0",
+    kind_map: Optional[Mapping[str, str]] = None,
+    intelligence_signals: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[List[str], List[Optional[str]], Dict[str, str], Dict[str, float], bool, List[str]]:
     tunable = policy.get("tunable", {})
-    guardrails = policy.get("frozen_guardrails", {})
     system_mode = policy.get("system_mode", "observe")
     exp_rate = float(tunable.get("exploration_rate", 0.05))
-    forbid_unverified_high = bool(guardrails.get("forbid_unverified_model_exploration_on_high_risk", True))
-    rng = random.Random(rng_seed)
     tier_index, has_tiers = _build_tier_index(tunable)
-    role_denylist = build_role_denylist(tunable)
-    role_denied_pairs: List[str] = []
+    scheduler_mode = tunable.get("scheduler_mode", "shadow")
 
     excluded: Dict[str, str] = {}
     warnings: List[str] = []
-    eligible: List[str] = []
-
-    strict = task.risk_level == "high" or not task.reversible
-    strict_context = "high_risk" if task.risk_level == "high" else "irreversible"
+    role_scores: Dict[str, List[Dict[str, Any]]] = {}
+    excluded_by_role: List[Dict[str, str]] = []
+    role_denied_pairs: List[str] = []
     unique_roles = list(dict.fromkeys(roles))
-    scheduler_mode = tunable.get("scheduler_mode", "shadow")
 
-    for model_id in candidates:
-        prof = profiles.get(model_id)
-        lat_checks = [_resolve_latency(prof, task.task_class, r) for r in unique_roles] if unique_roles else [_resolve_latency(prof, task.task_class, None)]
-        worst_health = "open" if any(c["health"] == "open" for c in lat_checks) else lat_checks[0]["health"]
-        uncalibrated = (not prof) or prof.get("calibration_status") in ("unknown", "insufficient_data")
-        drift_detected = bool(prof and prof.get("drift_detected"))
-        excl_reason = evaluate_candidate_qualification(
-            latency_health=worst_health,
-            drift_detected=drift_detected,
-            uncalibrated=uncalibrated,
-            strict=strict,
-            strict_context=strict_context,
+    evals = {
+        slot_role: evaluate_role_candidates(
+            slot_role,
+            candidates,
+            profiles,
+            task,
+            policy,
+            deliberation_level=deliberation_level,
+            kind_map=kind_map,
+            intelligence_signals=intelligence_signals,
             enforce_uncalibrated_on_strict=False,
+            tie_seed=rng_seed if rng_seed is not None else task.task_id,
         )
-        if excl_reason is not None:
-            excluded[model_id] = excl_reason
-            continue
-        eligible.append(model_id)
+        for slot_role in unique_roles
+    }
+
+    for slot_role in unique_roles:
+        ev = evals[slot_role]
+        excluded_by_role.append(ev["excluded"])
+        role_scores[slot_role] = [ev["items"][m] for m in ev["eligible"]]
+        for m in ev["role_denied"]:
+            role_denied_pairs.append(f"{m}:{slot_role}")
+
+    eligible: List[str] = []
+    for mid in candidates:
+        if unique_roles:
+            reasons = [ev["excluded"].get(mid) for ev in evals.values()]
+            if all(r is not None for r in reasons):
+                first_reason = next((str(r) for r in reasons if r and not str(r).startswith("role_denied:")), None)
+                if first_reason is not None:
+                    excluded[mid] = first_reason
+                    continue
+        eligible.append(mid)
 
     if candidates and not eligible:
         warnings.append(
@@ -968,128 +1096,45 @@ def _select_models_with_slots(
             "leaving selection empty (no fallback to open-health or drifted strict-task models)."
         )
 
-    # Determine conservative cost fallback: empirical avg_cost_usd -> pricing_prior -> unknown penalty.
     pricing = policy.get("pricing", {}) if isinstance(policy, dict) else {}
-    pricing_priors: Dict[str, float] = {}
-    known_empirical_costs: List[float] = []
-    for m in eligible:
-        prof = profiles.get(m)
-        if prof and prof.get("avg_cost_usd") is not None:
-            known_empirical_costs.append(float(prof["avg_cost_usd"]))
-        prior_val = _estimate_pricing_prior_usd(pricing, m, task)
-        if prior_val is not None:
-            pricing_priors[m] = prior_val
-    known_costs = known_empirical_costs or list(pricing_priors.values())
-    unknown_cost_fallback = float(
-        percentile(known_costs, 50.0)
-        if known_costs
-        else tunable.get("unknown_cost_penalty_usd", 0.25)
-    )
-    use_conservative = strict
-    hysteresis_margin = float(tunable.get("score_hysteresis_margin", 0.02))
-    tie_seed = rng_seed if rng_seed is not None else task.task_id
-
-    # Pre-score candidates independently per role (capability threshold first, then cost/speed).
-    role_scores: Dict[str, List[Tuple[int, int, float, str, str, float, float, str, str]]] = {}
-    any_calibrated = False
-    unknown_cost_models: List[str] = []
-    seen_unknown_cost = set()
     pricing_prior_models: List[str] = []
     seen_pricing_prior = set()
+    unknown_cost_models: List[str] = []
+    seen_unknown_cost = set()
     missing_latency_models: List[str] = []
     seen_missing_latency = set()
+    any_calibrated = False
 
-    for slot_role in set(roles):
-        mode_weights = _role_mode_weights(slot_role, task, deliberation_level, tunable)
-        tier_order = _tier_preference_for_role(slot_role, deliberation_level, task)
-        tier_rank_map = {tier: idx for idx, tier in enumerate(tier_order)}
-        is_core = _is_core_deliberation_role(slot_role, deliberation_level, task)
-        scored_for_role: List[Tuple[int, int, float, str, str, float, float, str, str]] = []
-
-        for model_id in eligible:
-            if slot_role in role_denylist.get(model_id, ()):
-                role_denied_pairs.append(f"{model_id}:{slot_role}")
-                continue
-            tier_name = tier_index.get(model_id, "unassigned")
-            tier_rank = tier_rank_map.get(tier_name, _DEFAULT_TIER_UNASSIGNED_RANK) if has_tiers else 0
-            tie_hash = _stable_hash(tie_seed, task.task_id, slot_role, model_id)
-            prof = profiles.get(model_id)
-            cost_info = _resolve_cost(
-                prof,
-                unknown_cost_fallback,
-                pricing_prior_usd=pricing_priors.get(model_id),
-            )
-            cost = float(cost_info["usd"])
-            lat_info = _resolve_latency(prof, task.task_class, slot_role)
-            if lat_info["ms"] is None and model_id not in seen_missing_latency:
-                seen_missing_latency.add(model_id)
-                missing_latency_models.append(model_id)
-
-            if not prof or prof.get("calibration_status") in ("unknown", "insufficient_data"):
-                if cost_info["source"] == "pricing_prior" and model_id not in seen_pricing_prior:
-                    seen_pricing_prior.add(model_id)
-                    pricing_prior_models.append(model_id)
-                scored_for_role.append((0, tier_rank, 0.5, model_id, "uncalibrated", 0.0, cost, tier_name, tie_hash))
-                continue
-            any_calibrated = True
-            success = lookup_calibrated_score(
-                prof,
-                task_class=task.task_class,
-                role=slot_role,
-                conservative=use_conservative,
-            )
-            if success is None:
-                success = 0.5
-            violation = prof.get("protocol_violation_rate") or 0.0
-            if cost_info["source"] == "pricing_prior":
-                if model_id not in seen_pricing_prior:
-                    seen_pricing_prior.add(model_id)
-                    pricing_prior_models.append(model_id)
-            elif cost_info["source"] == "unknown_fallback":
-                if model_id not in seen_unknown_cost:
-                    seen_unknown_cost.add(model_id)
-                    unknown_cost_models.append(model_id)
-            latency_s = (lat_info["ms"] or 0.0) / 1000.0
-            utility = (
-                success
-                - mode_weights.get("cost", 0.35) * cost
-                - mode_weights.get("violation", 0.5) * violation
-                - mode_weights.get("latency", 0.15) * (latency_s / 60.0)
-            )
-            ess = float(prof.get("effective_sample_size") or prof.get("verified_attribution_samples") or 0.0)
-            # Only demote calibrated models below neutral prior when evidence shows poor reliability.
-            demoted = 1 if (is_core and success < 0.5) else 0
-            scored_for_role.append((demoted, tier_rank, utility, model_id, "calibrated", ess, cost, tier_name, tie_hash))
-
-        scored_for_role.sort(key=lambda item: (item[0], item[1], -item[2], item[8], item[3]))
-
-        # Hysteresis / stability tie-break within the same demotion and tier band.
-        if hysteresis_margin > 0 and len(scored_for_role) > 1:
-            for i in range(len(scored_for_role) - 1):
-                a = scored_for_role[i]
-                b = scored_for_role[i + 1]
-                if (
-                    a[0] == b[0]
-                    and a[1] == b[1]
-                    and a[4] == "calibrated"
-                    and b[4] == "calibrated"
-                    and abs(a[2] - b[2]) <= hysteresis_margin
-                ):
-                    if (b[5] > a[5] and b[6] <= a[6]) or (b[5] >= a[5] * 2.0 and b[6] <= a[6] * 1.1):
-                        scored_for_role[i], scored_for_role[i + 1] = b, a
-
-        if eligible and not scored_for_role and role_denylist:
+    for slot_role in unique_roles:
+        scored_for_role = [it for it in role_scores[slot_role] if it["model_id"] in set(eligible)]
+        for it in scored_for_role:
+            mid = it["model_id"]
+            if it["cal_status"] == "calibrated":
+                any_calibrated = True
+            lat_info = it["latency"]
+            if lat_info.get("ms") is None and mid not in seen_missing_latency:
+                seen_missing_latency.add(mid)
+                missing_latency_models.append(mid)
+            cost_info = it["cost"]
+            if cost_info.get("source") == "pricing_prior" and mid not in seen_pricing_prior:
+                seen_pricing_prior.add(mid)
+                pricing_prior_models.append(mid)
+            elif cost_info.get("source") == "unknown_fallback" and it["cal_status"] == "calibrated" and mid not in seen_unknown_cost:
+                seen_unknown_cost.add(mid)
+                unknown_cost_models.append(mid)
+        role_scores[slot_role] = scored_for_role
+        if eligible and not scored_for_role and any(
+            str(r).startswith("role_denied:") for r in evals[slot_role]["excluded"].values()
+        ):
             warnings.append(
                 f"All eligible candidate models are excluded from role '{slot_role}' "
                 "by tunable.role_denylist; leaving slot unfilled (no fallback to denied model)."
             )
-        role_scores[slot_role] = scored_for_role
 
     if role_denied_pairs:
         warnings.append(
             "Excluded by tunable.role_denylist: " + ", ".join(sorted(set(role_denied_pairs))) + "."
         )
-
     if pricing_prior_models:
         warnings.append(
             f"Reference pricing_prior cost used for model(s) {', '.join(pricing_prior_models)} "
@@ -1098,7 +1143,7 @@ def _select_models_with_slots(
     if unknown_cost_models:
         warnings.append(
             f"Unknown average cost for calibrated model(s) {', '.join(unknown_cost_models)}; "
-            f"applied conservative fallback cost ${unknown_cost_fallback:.4f} instead of $0.0."
+            "applied conservative fallback cost instead of $0.0."
         )
     if missing_latency_models and eligible:
         warnings.append(
@@ -1106,7 +1151,7 @@ def _select_models_with_slots(
             "speed is NOT validated as measured fast."
         )
 
-    has_core_slot = any(_is_core_deliberation_role(r, deliberation_level, task) for r in roles)
+    has_core_slot = any(is_core_deliberation_role(r, deliberation_level, task) for r in roles)
     if not any_calibrated and eligible:
         if has_tiers:
             warnings.append(
@@ -1124,18 +1169,6 @@ def _select_models_with_slots(
                 "Insufficient verified historical samples; selecting distinct families evenly without inventing rankings."
             )
 
-    # Conservative exploration only in adaptive mode on non-high-risk, non-D2/D3 tasks.
-    exploration_eligible = (
-        system_mode == "adaptive"
-        and any_calibrated
-        and deliberation_level not in ("D2", "D3")
-        and not (task.risk_level == "high" and forbid_unverified_high)
-        and len(eligible) > len(roles)
-    )
-    exploration_triggered = bool(exploration_eligible and rng.random() < exp_rate)
-    is_exploration = False
-    exploration_probs: Dict[str, float] = {}
-
     selected: List[str] = []
     slot_models: List[Optional[str]] = [None] * len(roles)
     used_families = set()
@@ -1143,33 +1176,56 @@ def _select_models_with_slots(
     downgraded_core_notes: List[str] = []
     uncalibrated_flagship_used = False
     uncalibrated_selected: List[str] = []
+    is_exploration = False
+    exploration_probs: Dict[str, float] = {}
 
-    def _pick_for_slot(slot_role: str, prefer_exploration: bool) -> Optional[Tuple[str, str, str]]:
-        nonlocal is_exploration
-        pool = [item for item in role_scores[slot_role] if item[3] not in used_models]
-        if not pool:
+    def _pick_from_pool(pool: List[Dict[str, Any]]) -> Optional[Tuple[str, str, str]]:
+        avail = [it for it in pool if it["model_id"] not in used_models]
+        if not avail:
             return None
-        if prefer_exploration:
-            uncalibrated = [item for item in pool if item[4] == "uncalibrated"]
-            if uncalibrated:
-                pick = rng.choice(uncalibrated)
-                is_exploration = True
-                p_each = round(exp_rate / len(uncalibrated), 4)
-                for item in uncalibrated:
-                    exploration_probs[item[3]] = p_each
-                return pick[3], pick[7], pick[4]
-        # First pass: prefer distinct inferred families to reduce correlated priors.
-        for item in pool:
-            if infer_model_family(item[3]) not in used_families:
-                return item[3], item[7], item[4]
-        # Second pass: allow overlapping family when distinct families are exhausted.
-        pick = pool[0]
-        return pick[3], pick[7], pick[4]
+        for it in avail:
+            if infer_model_family(it["model_id"]) not in used_families:
+                return it["model_id"], it["tier_name"], it["cal_status"]
+        it = avail[0]
+        return it["model_id"], it["tier_name"], it["cal_status"]
 
     for idx, slot_role in enumerate(roles):
-        chosen = _pick_for_slot(
-            slot_role, prefer_exploration=(exploration_triggered and idx == 0)
+        pool = role_scores.get(slot_role, [])
+        chosen: Optional[Tuple[str, str, str]] = None
+
+        cold_start_ok = (
+            idx == 0
+            and not is_exploration
+            and system_mode == "adaptive"
+            and task.risk_level == "low"
+            and task.reversible
+            and task.deterministic_check_sufficient is True
+            and deliberation_level == "D0"
+            and not is_core_deliberation_role(slot_role, deliberation_level, task)
+            and len(pool) > 1
+            and exp_rate > 0
         )
+        if cold_start_ok:
+            max_extra = float(tunable.get("cold_start_exploration_max_extra_usd", 0.05))
+            price_vals: List[float] = []
+            for it in pool:
+                pv = _estimate_pricing_prior_usd(pricing, it["model_id"], task)
+                price_vals.append(float(pv if pv is not None else it["cost"]["usd"]))
+            price_spread = (max(price_vals) - min(price_vals)) if price_vals else 0.0
+            if price_spread <= max_extra:
+                seed_base = int(rng_seed) if rng_seed is not None else int(_stable_hash("", task.task_id)[:8], 16)
+                exp_rng = random.Random(seed_base ^ 0x5EED)
+                draw = exp_rng.random()
+                if draw < exp_rate:
+                    exp_pool = [it for it in pool if it["cal_status"] == "uncalibrated"] or pool
+                    pick_item = exp_rng.choice(exp_pool)
+                    p_each = round(1.0 / len(exp_pool), 6)
+                    exploration_probs = {it["model_id"]: p_each for it in exp_pool}
+                    is_exploration = True
+                    chosen = (pick_item["model_id"], pick_item["tier_name"], pick_item["cal_status"])
+
+        if chosen is None:
+            chosen = _pick_from_pool(pool)
         if chosen is None:
             continue
         model_id, tier_name, cal_status = chosen
@@ -1180,7 +1236,7 @@ def _select_models_with_slots(
         if cal_status == "uncalibrated":
             uncalibrated_selected.append(model_id)
 
-        if has_tiers and _is_core_deliberation_role(slot_role, deliberation_level, task):
+        if has_tiers and is_core_deliberation_role(slot_role, deliberation_level, task):
             if tier_name != "flagship":
                 excluded_flagships = [
                     m for m, reason in excluded.items() if tier_index.get(m) == "flagship"
@@ -1207,11 +1263,12 @@ def _select_models_with_slots(
             "Flagship deliberation seat(s) selected via tunable.model_tiers prior without sufficient verified samples; "
             "treat as initial prior until calibrated data accumulates."
         )
-    if strict and uncalibrated_selected and scheduler_mode != "active":
+    if (task.risk_level == "high" or not task.reversible) and uncalibrated_selected and scheduler_mode != "active":
+        strict_context = "high_risk" if task.risk_level == "high" else "irreversible"
         warnings.append(
             f"Strict task ({strict_context}): baseline selection includes uncalibrated model(s) "
-            f"{', '.join(uncalibrated_selected)} via prior/fallback; scheduler_mode='active' blocks "
-            "uncalibrated candidates on strict tasks."
+            f"{', '.join(uncalibrated_selected)} via prior/fallback; core deliberation seat prior/fallback applies "
+            "because scheduler_mode='active' blocks uncalibrated candidates on strict tasks."
         )
 
     if len(used_families) < len(selected) and len(selected) > 1:
@@ -1219,7 +1276,6 @@ def _select_models_with_slots(
             "Fewer distinct inferred model families than requested roles; label deliberation as multi-session where overlapping."
         )
 
-    # Emit honest selection_probabilities: {} for deterministic picks (no fabricated proxies).
     probs: Dict[str, float] = exploration_probs if is_exploration else {}
 
     return selected, slot_models, excluded, probs, is_exploration, warnings

@@ -35,6 +35,10 @@ Do **not** promise or imply capabilities that this skill cannot perform in Zed:
 - **Cannot read live exact billing telemetry** or guaranteed per-call token invoices from inside the skill.
 - **Cannot automatically persist cross-session model profiles** unless explicitly configured and authorized by the user.
 - **Cannot override parent model inheritance or configured subagent defaults** beyond the documented `spawn_agent` parameters.
+- **Synchronous subagents — `session_id` is not a background handle:** `spawn_agent` blocks until the subagent finishes. There is no background task handle, completion webhook, or per-item wait API in the current Zed skill contract. Therefore:
+  - After deciding to delegate, emit **all currently ready, mutually non-conflicting** `spawn_agent` calls and native tool calls in the **same parallel tool-call batch** (`phase_plan.coordination.execution_batches[0]` plus independent parent L1 calls).
+  - Do **not** busy-poll, sleep-loop, or re-run already-dispatched work while waiting (`wait_policy: consume_returned_results_no_idle_polling`). When a parallel batch returns, consume the returned results immediately; steps that depend on other returned items (`phase_index` / `depends_on_phases`) proceed without waiting on unrelated slow items.
+  - Do **not** claim the parent "continued in the background while subagents ran" after the batch already blocked, and do not build cross-turn async schedulers until Zed exposes verifiable per-item completion or wait primitives.
 - **ACP / external agents** are separate runtimes with their own model selection, authentication, tools, and permissions; never assume one is installed or authorized.
 
 ## 4. Exact-ID & Fallback Discipline
@@ -42,6 +46,8 @@ Do **not** promise or imply capabilities that this skill cannot perform in Zed:
 - Never invent, normalize, or paraphrase a model ID. Copy the exact string returned by `list_agents_and_models`.
 - If a user requests a specific model that is absent or unsupported for native `spawn_agent`, mark it `unavailable` (or `unknown` if the listing is incomplete), explain clearly, and do **not** silently substitute another model.
 - Only omit `model` to inherit the user's configured default when no specific override was requested and fallback is allowed.
+- `models recommend` and `models --rank` never substitute for `list_agents_and_models`: `models recommend` marks `requires_live_models: true` and returns `recommended: null` unless explicit `--models` are given. Rows in `--rank` include `dispatchable` (in `available_models` if supplied, and `model_kind != "reference_only"`), but host confirmation still comes from Zed's native inventory.
+- Constraints come **only** from explicit user instruction encoded into `metadata.model_constraints`; mentioning a model in conversation is not a pin or ban. Also do not silently substitute a model without logging why: pass `deviation_reason` on that attempt in `car sample record` and report `recommendation_alignment`.
 
 For dispatch labels, `> \*` chat notices (`路由决策`, optional host-supplied `主代理` line), batch recaps, and empty-output stop-loss, use the single authoritative rules in `SKILL.md` ("Decision Checkpoint" and "Zed Runtime & Dispatch Display") rather than duplicating them here.
 

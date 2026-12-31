@@ -70,6 +70,8 @@ OPTIONAL_TUNABLE_KEYS = (
     "model_tiers",
     "role_denylist",
     "autonomy_mode",
+    "cold_start_exploration_max_extra_usd",
+    "intelligence_prior_strength",
 )
 
 
@@ -318,6 +320,26 @@ def validate_policy(policy: Dict[str, Any]) -> List[str]:
             errors.append(
                 f"invalid tunable.autonomy_mode: {mode!r}; allowed: {', '.join(AUTONOMY_MODES)}"
             )
+
+    if "cold_start_exploration_max_extra_usd" in tunable:
+        val = tunable.get("cold_start_exploration_max_extra_usd")
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(val)
+            or val < 0
+        ):
+            errors.append("invalid tunable.cold_start_exploration_max_extra_usd: expected finite number >= 0")
+
+    if "intelligence_prior_strength" in tunable:
+        val = tunable.get("intelligence_prior_strength")
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(val)
+            or val <= 0
+        ):
+            errors.append("invalid tunable.intelligence_prior_strength: expected finite number > 0")
 
     return errors
 

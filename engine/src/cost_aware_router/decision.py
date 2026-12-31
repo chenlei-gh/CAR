@@ -187,9 +187,45 @@ def evaluate_collaboration_voi(
     else:
         aligned_deliberation_level = "D2"
 
+    cost_samples: List[float] = []
+    lat_samples: List[float] = []
+    pricing_models = (policy.get("pricing") or {}).get("models") or {} if isinstance(policy, dict) else {}
+    lookup_ids = candidates or sorted(pricing_models.keys())
+    for mid in lookup_ids:
+        prof = profiles.get(mid) if isinstance(profiles, dict) else None
+        c_usd = prof.get("avg_cost_usd") if isinstance(prof, dict) else None
+        if isinstance(c_usd, (int, float)) and not isinstance(c_usd, bool):
+            cost_samples.append(float(c_usd))
+        l_ms = prof.get("avg_latency_ms") if isinstance(prof, dict) else None
+        if l_ms is None and isinstance(prof, dict) and isinstance(prof.get("latency"), dict):
+            l_ms = prof["latency"].get("effective_ms")
+        if isinstance(l_ms, (int, float)) and not isinstance(l_ms, bool):
+            lat_samples.append(float(l_ms))
+
+    avg_cost = round(sum(cost_samples) / len(cost_samples), 6) if cost_samples else None
+    avg_lat = round(sum(lat_samples) / len(lat_samples), 2) if lat_samples else None
+    overhead_ms = 5000
+    expected_costs_by_scheme: Dict[str, Optional[float]] = {}
+    for code in ("A", "B", "C", "D", "E"):
+        calls_n = COLLABORATION_SCHEMES[code]["typical_model_calls"]
+        expected_costs_by_scheme[code] = round(avg_cost * calls_n, 6) if avg_cost is not None else None
+
+    economics = {
+        "cost_basis": "estimated_not_measured",
+        "time_basis": "estimated_not_measured",
+        "avg_cost_per_call_usd": avg_cost,
+        "avg_latency_ms": avg_lat,
+        "coordination_overhead_ms_estimate": overhead_ms,
+        "serial_latency_ms_sum": (round(avg_lat * 2, 2) if avg_lat is not None else None),
+        "parallel_batch_latency_ms_max_plus_overhead": (round(max(lat_samples) + overhead_ms, 2) if lat_samples else None),
+        "expected_costs_by_scheme": expected_costs_by_scheme,
+        "note": "Estimated from profile average cost/latency or empty priors; not measured per-call billing or wall-clock time.",
+    }
+
     return {
         "recommended_scheme": recommended,
         "recommended_scheme_name": COLLABORATION_SCHEMES[recommended]["name"],
+        "economics": economics,
         "aligned_deliberation_level": aligned_deliberation_level,
         "alignment_note": (
             "Scheme A/B map to D0, C to D1, and D/E to D2 (D3 for high-impact decisions "

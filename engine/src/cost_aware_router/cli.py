@@ -144,6 +144,7 @@ def _build_model_rankings(
     ref_output_tokens: int,
     model_tiers: Optional[Dict[str, Any]] = None,
     role_denylist: Optional[Dict[str, Any]] = None,
+    intelligence_store: Any = None,
 ) -> Dict[str, Any]:
     """Build full multi-dimensional model rankings without hiding cold-start models.
 
@@ -174,6 +175,45 @@ def _build_model_rankings(
     ref_out = max(0, int(ref_output_tokens))
     tier_map = _tier_map_from_tunable({"model_tiers": model_tiers or {}})
     norm_denylist = role_denylist if isinstance(role_denylist, dict) else {}
+    intel_kind_map: Dict[str, str] = {}
+    if intelligence_store is not None:
+        try:
+            intel_kind_map = intelligence_store._model_kind_map()
+        except Exception:
+            intel_kind_map = {}
+
+    intel_cache: Dict[str, Dict[str, Any]] = {}
+
+    def _model_intelligence_info(mid: str) -> Dict[str, Any]:
+        if intelligence_store is None:
+            return {"status": "unavailable"}
+        if mid in intel_cache:
+            return intel_cache[mid]
+        try:
+            prof = intelligence_store.build_model_profile(mid, _kind_map=intel_kind_map)
+            p_eff = prof.get("pricing") or {}
+            eff_rec = p_eff.get("effective") or {}
+            fus = prof.get("fusion") or {}
+            lv = prof.get("local_verified") or {}
+            bm = prof.get("benchmarks") or {}
+            info = {
+                "status": "ok",
+                "model_kind": (prof.get("registry") or {}).get("model_kind", "local") if isinstance(prof.get("registry"), dict) else "unregistered",
+                "effective_price_track": p_eff.get("effective_track"),
+                "input_per_1m_usd": eff_rec.get("input_per_1m_usd"),
+                "output_per_1m_usd": eff_rec.get("output_per_1m_usd"),
+                "price_warnings": p_eff.get("warnings") or [],
+                "fused_score": fus.get("fused_score"),
+                "score_basis": fus.get("basis"),
+                "benchmark_prior_score": bm.get("prior_score"),
+                "benchmark_harness_warning": bm.get("harness_warning", False),
+                "local_success_rate": lv.get("success_rate"),
+                "local_effective_n": lv.get("effective_n", 0),
+            }
+        except Exception as exc:
+            info = {"status": "error", "message": f"{type(exc).__name__}: {exc}"}
+        intel_cache[mid] = info
+        return info
 
     rows: List[Dict[str, Any]] = []
     for mid in all_ids:
@@ -252,6 +292,10 @@ def _build_model_rankings(
             "provider": identity["provider"],
             "match_status": identity["match_status"],
             "in_live_inventory": mid in set(available_models) if available_models else None,
+            "dispatchable": bool(
+                (mid in set(available_models) if available_models else True)
+                and intel_kind_map.get(mid, "local") != "reference_only"
+            ),
             "price": {
                 "status": "ok" if ref_usd is not None or avg_cost_usd is not None else "insufficient_data",
                 "reference_cost_usd": ref_usd,
@@ -293,6 +337,7 @@ def _build_model_rankings(
             "tier": tier_map.get(mid, "unassigned"),
             "denied_roles": list(norm_denylist.get(mid, [])),
             "by_task_class": prof.get("by_task_class") or {},
+            "model_intelligence": _model_intelligence_info(mid),
         })
 
     def _sorted_view(key_fn, *, reverse: bool = False):
@@ -583,9 +628,29 @@ def build_parser() -> argparse.ArgumentParser:
     view.add_argument("--health", action="store_true")
     view.add_argument("--performance", action="store_true")
     view.add_argument("--rank", action="store_true", help="Show full multi-dimensional rankings across all known/candidate models.")
-    models_parser.add_argument("--models", default="", help="Optional comma-separated candidate model IDs for --rank.")
+    view.add_argument("--funnel", action="store_true", help="Show model selection funnel excluding synthetic tasks (read-only).")
+    models_parser.add_argument("--models", default="", help="Optional comma-separated candidate model IDs for --rank/--funnel.")
+    models_parser.add_argument("--task-class", default=None, help="Optional task_class filter for --funnel.")
+    models_parser.add_argument("--role", default=None, help="Optional role filter for --funnel call counts.")
     models_parser.add_argument("--input-tokens", type=int, default=20000, help="Reference input tokens for price ranking (default: 20000).")
     models_parser.add_argument("--output-tokens", type=int, default=4000, help="Reference output tokens for price ranking (default: 4000).")
+    models_sub = models_parser.add_subparsers(dest="models_cmd", required=False)
+    p_mprof = models_sub.add_parser("profile", help="Show fused benchmark + local verified profile for a model (read-only).")
+    p_mprof.add_argument("--model", required=True, help="Exact model ID.")
+    p_mprof.add_argument("--task-class", default=None, help="Optional task class to focus benchmark prior.")
+    p_mprof.add_argument("--role", default=None, help="Optional role filter for local outcomes.")
+    p_mprof.add_argument("--prior-strength", type=float, default=15.0, help="Bayesian shrinkage prior strength (default: 15.0).")
+    p_mprof.add_argument("--harness", default=None, help="Optional benchmark harness filter.")
+    p_mrec = models_sub.add_parser("recommend", help="Rank candidates by expected total completion cost (read-only).")
+    p_mrec.add_argument("--task-class", required=True, help="CAR task_class.")
+    p_mrec.add_argument("--role", default="executor", help="Target agent role (default: executor).")
+    p_mrec.add_argument("--models", default="", help="Optional comma-separated candidate model IDs.")
+    p_mrec.add_argument("--mode", choices=("auto", "economy", "balanced", "quality", "speed"), default="auto")
+    p_mrec.add_argument("--est-input", type=int, default=20000, help="Estimated input tokens (default: 20000).")
+    p_mrec.add_argument("--est-output", type=int, default=4000, help="Estimated output tokens (default: 4000).")
+    p_mrec.add_argument("--min-score", type=float, default=None, help="Optional minimum fused score (0-100).")
+    p_mrec.add_argument("--prior-strength", type=float, default=15.0, help="Bayesian shrinkage prior strength (default: 15.0).")
+    p_mrec.add_argument("--harness", default=None, help="Optional benchmark harness filter.")
 
     p_eval = sub.add_parser("evaluate", help="Compute metrics, experiment comparison, or attribution summary.")
     p_eval.add_argument("--mode", choices=("metrics", "experiments", "attributions"), default="metrics")
@@ -880,6 +945,109 @@ def build_parser() -> argparse.ArgumentParser:
     p_tel_rec.add_argument("--link", action="append", default=[], help="Explicit link in format thread_id:task_id or thread_id:task_id:call_id (repeatable).")
     p_tel_rec.add_argument("--enrich", action="store_true", help="Fill NULL token/cached/turn_time_ms fields on explicitly linked calls (never overwrites or fabricates cost).")
 
+
+    p_intel = sub.add_parser(
+        "intelligence",
+        help="Model Intelligence: auto-discovery, dual-track pricing, benchmarks, and fusion status.",
+    )
+    p_intel_sub = p_intel.add_subparsers(dest="intelligence_cmd", required=True)
+    p_intel_sub.add_parser("status", help="Inspect registered models, pricing freshness/locks, and benchmark coverage (read-only).")
+    p_intel_sub.add_parser("discover", help="Discover models from active policy, ledger calls, and imported Zed telemetry.")
+    p_intel_ref = p_intel_sub.add_parser("refresh", help="Sync policy pricing, discover models, and optionally fetch online price sources.")
+    p_intel_ref.add_argument("--online", action="store_true", help="Allow HTTPS fetch from structured price sources.")
+    p_intel_ref.add_argument("--sources", default="openrouter,litellm", help="Comma-separated sources (default: openrouter,litellm).")
+    p_intel_ref.add_argument("--provider-url", default="", help="Optional custom HTTPS provider pricing endpoint.")
+    p_intel_ref.add_argument("--provider-name", default="provider_api", help="Source label for custom provider API.")
+    p_intel_ref.add_argument("--all-models", action="store_true", help="Ingest all upstream models instead of filtering to known/aliased models.")
+    p_intel_ref.add_argument("--force", action="store_true", help="Bypass unchanged-value dedupe and anomaly guardrails.")
+    p_intel_ref.add_argument("--dry-run", action="store_true", help="Preview fetched matches without writing to the ledger.")
+    p_intel_ref.add_argument("--if-stale", action="store_true", help="Only fetch online when an unlocked price is expired or no reference price exists.")
+    p_intel_map = p_intel_sub.add_parser(
+        "map",
+        help="Explicitly set or clear human-confirmed upstream_model/canonical_alias mapping for a model.",
+    )
+    p_intel_map.add_argument("--model", required=True, help="Local model ID to map.")
+    p_intel_map.add_argument("--upstream-model", default=None, help="Explicit upstream model ID for reference price/benchmark lookup (pass '' to clear).")
+    p_intel_map.add_argument("--canonical-alias", default=None, help="Optional canonical alias ID (pass '' to clear).")
+    p_intel_map.add_argument("--provider", default=None, help="Optional provider label override (pass '' to clear/keep).")
+    p_intel_map.add_argument("--notes", default="", help="Optional mapping note (must not contain secrets).")
+    p_intel_cand = p_intel_sub.add_parser(
+        "candidates",
+        help="Preview candidate upstream pricing keys per model (strictly read-only, advisory only).",
+    )
+    p_intel_cand.add_argument("--online", action="store_true", help="Allow HTTPS fetch from structured price sources.")
+    p_intel_cand.add_argument("--sources", default="openrouter,litellm", help="Comma-separated sources (default: openrouter,litellm).")
+    p_intel_cand.add_argument("--provider-url", default="", help="Optional custom HTTPS provider pricing endpoint.")
+    p_intel_cand.add_argument("--provider-name", default="provider_api", help="Source label for custom provider API.")
+    p_intel_cand.add_argument("--model", action="append", default=None, help="Optional model ID to preview (repeatable).")
+    p_intel_cand.add_argument("--limit", type=int, default=5, help="Max candidate keys per model (default: 5).")
+
+    p_price = sub.add_parser(
+        "pricing",
+        help="Dual-track versioned model pricing (channel vs reference) with anomaly/lock guards.",
+    )
+    p_price_sub = p_price.add_subparsers(dest="pricing_cmd", required=True)
+    p_price_set = p_price_sub.add_parser("set", help="Record a new versioned price entry for a model.")
+    p_price_set.add_argument("--model", required=True, help="Exact model ID.")
+    p_price_set.add_argument("--track", choices=("channel", "reference"), required=True)
+    p_price_set.add_argument("--input", required=True, help="Price JSON string, file path, or '-'.")
+    p_price_set.add_argument("--priority", default="P2", help="Evidence priority P0-P6 (default: P2).")
+    p_price_set.add_argument("--source", default="manual", help="Source label (default: manual).")
+    p_price_set.add_argument("--lock", action="store_true", help="Lock this price against automatic overwrites.")
+    p_price_set.add_argument("--force", action="store_true", help="Override lock/conflict/jump quarantine guards.")
+    p_price_ref = p_price_sub.add_parser("refresh", help="Refresh pricing from policy and optional structured HTTPS sources.")
+    p_price_ref.add_argument("--online", action="store_true", help="Allow HTTPS fetch from structured price sources.")
+    p_price_ref.add_argument("--sources", default="openrouter,litellm", help="Comma-separated sources (default: openrouter,litellm).")
+    p_price_ref.add_argument("--provider-url", default="", help="Optional custom HTTPS provider pricing endpoint.")
+    p_price_ref.add_argument("--provider-name", default="provider_api", help="Source label for custom provider API.")
+    p_price_ref.add_argument("--all-models", action="store_true", help="Ingest all upstream models instead of filtering to known/aliased models.")
+    p_price_ref.add_argument("--force", action="store_true")
+    p_price_ref.add_argument("--dry-run", action="store_true")
+    p_price_ref.add_argument("--if-stale", action="store_true", help="Only fetch online when an unlocked price is expired or no reference price exists.")
+    p_price_hist = p_price_sub.add_parser("history", help="List immutable versioned price history (read-only).")
+    p_price_hist.add_argument("--model", default=None)
+    p_price_hist.add_argument("--track", choices=("channel", "reference"), default=None)
+    p_price_hist.add_argument("--limit", type=int, default=100)
+    p_price_diff = p_price_sub.add_parser("diff", help="Diff latest two versions on a track, or channel vs reference (read-only).")
+    p_price_diff.add_argument("--model", required=True)
+    p_price_diff.add_argument("--track", choices=("channel", "reference"), default=None)
+    p_price_rb = p_price_sub.add_parser("rollback", help="Append a new active price version restoring a previous version.")
+    p_price_rb.add_argument("--model", required=True)
+    p_price_rb.add_argument("--track", choices=("channel", "reference"), required=True)
+    p_price_rb.add_argument("--version", type=int, required=True)
+    p_price_ap = p_price_sub.add_parser("approve", help="Approve a pending_review or quarantined price version as active.")
+    p_price_ap.add_argument("--model", required=True)
+    p_price_ap.add_argument("--track", choices=("channel", "reference"), required=True)
+    p_price_ap.add_argument("--version", type=int, required=True)
+    p_price_est = p_price_sub.add_parser("estimate", help="Compute deterministic tiered USD cost breakdown (read-only).")
+    p_price_est.add_argument("--model", required=True)
+    p_price_est.add_argument("--input-tokens", type=int, default=0)
+    p_price_est.add_argument("--output-tokens", type=int, default=0)
+    p_price_est.add_argument("--cache-read", type=int, default=0)
+    p_price_est.add_argument("--cache-write", type=int, default=0)
+    p_price_est.add_argument("--reasoning", type=int, default=0)
+
+    p_bench = sub.add_parser(
+        "benchmarks",
+        help="Multi-source model benchmark records (deduplicated & harness-isolated).",
+    )
+    p_bench_sub = p_bench.add_subparsers(dest="benchmarks_cmd", required=True)
+    p_bench_imp = p_bench_sub.add_parser("import", help="Import benchmark JSON array (or {records:[...]}).")
+    p_bench_imp.add_argument("--input", required=True, help="JSON string, file path, or '-'.")
+    p_bench_ref = p_bench_sub.add_parser("refresh", help="Check benchmark staleness, ingest a snapshot JSON, or fetch online benchmarks.")
+    p_bench_ref.add_argument("--input", default="", help="Optional benchmark snapshot JSON string/file/'-'.")
+    p_bench_ref.add_argument("--stale-days", type=int, default=7)
+    p_bench_ref.add_argument("--online", action="store_true", help="Fetch benchmarks from online public sources (SWE-bench, LiveBench).")
+    p_bench_ref.add_argument("--sources", default="swe_bench,livebench", help="Comma-separated online benchmark sources (default: swe_bench,livebench).")
+    p_bench_ref.add_argument("--dry-run", action="store_true", help="Preview online/offline refresh without writing to the ledger.")
+    p_bench_ref.add_argument("--release", default="", help="Optional LiveBench release date (YYYY-MM-DD); auto-discovered if omitted.")
+    p_bench_ref.add_argument("--all-models", action="store_true", help="Also store unmatched (non-ambiguous) benchmark labels as reference_only.")
+    p_bench_ref.add_argument("--harness", default=None, help="Optional agent harness filter for benchmark records.")
+    p_bench_cmp = p_bench_sub.add_parser("compare", help="Compare normalized scores without mixing harnesses (read-only).")
+    p_bench_cmp.add_argument("--dimension", default=None)
+    p_bench_cmp.add_argument("--models", default="")
+    p_bench_cmp.add_argument("--harness", default=None)
+
     p_sampling = sub.add_parser(
         "sampling",
         help="Inspect sampling pipeline health, timing coverage, and attribution gaps.",
@@ -908,6 +1076,124 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--limit", type=int, default=50)
 
     return parser
+
+
+def _execute_route_command(
+    args: Any,
+    policy: Dict[str, Any],
+    policy_warning: Optional[str],
+    paths: Dict[str, Path],
+    ledger: Any = None,
+) -> int:
+    task = _task_from_dict(_load_json_arg(args.input))
+    models = [m.strip() for m in args.models.split(",") if m.strip()]
+    route_policy = policy
+    intel_injected: Dict[str, str] = {}
+    policy_price_models = ((policy.get("pricing") or {}).get("models") or {})
+    missing_policy_price = [m for m in models if m not in policy_price_models]
+    store_route = ledger.intelligence() if ledger is not None else None
+    if (
+        missing_policy_price
+        and store_route is not None
+        and store_route.tables_status().get("model_price_versions")
+    ):
+        route_policy = {
+            **policy,
+            "pricing": {
+                **(policy.get("pricing") or {}),
+                "models": dict(policy_price_models),
+            },
+        }
+        for m in missing_policy_price:
+            resolved = store_route.resolve_effective_price(m, policy=policy)
+            eff_rec = resolved.get("effective")
+            if not isinstance(eff_rec, dict):
+                continue
+            in_r = eff_rec.get("input_per_1m_usd")
+            out_r = eff_rec.get("output_per_1m_usd")
+            if in_r is None or out_r is None:
+                continue
+            entry: Dict[str, Any] = {
+                "input_per_1m_usd": in_r,
+                "output_per_1m_usd": out_r,
+                "source": f"model_intelligence_{resolved.get('effective_track')}",
+            }
+            for opt_k in (
+                "cache_read_per_1m_usd",
+                "cache_write_per_1m_usd",
+                "reasoning_per_1m_usd",
+            ):
+                if eff_rec.get(opt_k) is not None:
+                    entry[opt_k] = eff_rec[opt_k]
+            route_policy["pricing"]["models"][m] = entry
+            intel_injected[m] = str(resolved.get("effective_track"))
+    include_scheduler = bool(args.explain or args.record)
+    decision = route_task(
+        task,
+        route_policy,
+        available_models=models,
+        ledger=ledger,
+        include_scheduler=include_scheduler,
+    )
+    if intel_injected:
+        decision.warnings.append(
+            "Model intelligence pricing used for unpriced --models entries "
+            f"(reference track is upstream list price, not channel billing): {intel_injected}"
+        )
+    if args.record and ledger is not None:
+        meta_to_store = dict(task.metadata) if isinstance(task.metadata, dict) else {}
+        if decision.decision_snapshot:
+            meta_to_store["decision_snapshot"] = decision.decision_snapshot
+        ledger.record_task(
+            task_id=task.task_id,
+            task_class=task.task_class,
+            summary=task.summary,
+            risk_level=task.risk_level,
+            reversible=task.reversible,
+            mode=task.mode,
+            budget_mode=task.budget_mode,
+            task_budget_usd=decision.budget_plan.get("task_budget_usd"),
+            max_calls=int(decision.budget_plan["max_calls"]),
+            execution_path=decision.execution_path,
+            deliberation_level=decision.deliberation_level,
+            policy_version=decision.policy_version,
+            system_mode=decision.system_mode,
+            candidate_models=decision.candidate_models,
+            excluded_models=decision.excluded_models,
+            selection_probabilities=decision.selection_probabilities,
+            is_exploration=decision.is_exploration,
+            metadata=meta_to_store,
+        )
+    if args.compact:
+        scheduler_info = decision.phase_plan.get("scheduler")
+        out = {
+            "task_id": decision.task_id,
+            "execution_path": decision.execution_path,
+            "execution_allowed": decision.execution_allowed,
+            "deliberation_level": decision.deliberation_level,
+            "roles": decision.roles,
+            "selected_models": decision.selected_models,
+            "excluded_models": decision.excluded_models,
+            "warnings": decision.warnings,
+            "reason": decision.reason,
+            "requires_authorization": decision.requires_authorization,
+            "budget_mode": decision.budget_plan.get("budget_mode", task.budget_mode),
+            "scheduler_mode": (
+                scheduler_info.get("mode") if isinstance(scheduler_info, dict) else None
+            ),
+        }
+    else:
+        out = decision.to_dict()
+        if intel_injected:
+            out["intelligence_pricing_injected"] = intel_injected
+        if args.explain:
+            out["explanation"] = decision.phase_plan.get("scheduler", {"status": "not_applicable"})
+        else:
+            for item in out["phase_plan"].get("scheduler", {}).get("assignments", []):
+                item.pop("options_considered", None)
+    if policy_warning:
+        out["policy_warning"] = policy_warning
+    return _emit(out, 0 if decision.execution_allowed else 2)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -953,7 +1239,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         exp_schema_info: Optional[Dict[str, Any]] = None
         if args.command not in ("recover", "migrate") and paths["db"].exists():
             try:
-                with Ledger(paths["db"], read_only=args.command in ("experience", "models")) as auth_ledger:
+                is_read_only_cmd = (
+                    args.command in ("experience", "models")
+                    or (args.command == "intelligence" and (args.intelligence_cmd in ("status", "candidates") or (args.intelligence_cmd == "refresh" and args.dry_run)))
+                    or (args.command == "pricing" and (args.pricing_cmd in ("history", "diff", "estimate") or (args.pricing_cmd == "refresh" and args.dry_run)))
+                    or (args.command == "benchmarks" and (args.benchmarks_cmd == "compare" or (args.benchmarks_cmd == "refresh" and (args.dry_run or (not args.input and not args.online)))))
+                    or (args.command == "route" and not args.record)
+                )
+                with Ledger(paths["db"], read_only=is_read_only_cmd) as auth_ledger:
                     auth = auth_ledger.get_authoritative_policy()
                     if args.command == "experience" and args.experience_cmd == "add":
                         exp_schema_info = auth_ledger.inspect_schema_compatibility()
@@ -1402,8 +1695,273 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "summary": summarize_telemetry_rows(parsed["events"]),
             })
 
+        if args.command == "intelligence" and args.intelligence_cmd == "status":
+            if not paths["db"].exists():
+                return _emit({"ledger_exists": False, "registered_models": 0, "tables": {}})
+            with Ledger(paths["db"], read_only=True) as ledger:
+                return _emit({"ledger_exists": True, **ledger.intelligence().intelligence_status()})
+
+        if args.command == "intelligence" and args.intelligence_cmd == "candidates":
+            srcs = [s.strip() for s in args.sources.split(",") if s.strip()]
+            limit_val = max(1, min(25, int(args.limit)))
+            if paths["db"].exists():
+                with Ledger(paths["db"], read_only=True) as ledger:
+                    res = ledger.intelligence().preview_upstream_candidates(
+                        policy=policy,
+                        models=args.model,
+                        sources=srcs,
+                        provider_url=args.provider_url.strip() or None,
+                        provider_name=args.provider_name.strip() or "provider_api",
+                        online=bool(args.online),
+                        limit_per_model=limit_val,
+                    )
+                return _emit({"ledger_exists": True, **res})
+            import sqlite3
+            from .intelligence import IntelligenceStore
+            with sqlite3.connect(":memory:") as mem_conn:
+                mem_conn.row_factory = sqlite3.Row
+                store = IntelligenceStore(mem_conn)
+                res = store.preview_upstream_candidates(
+                    policy=policy,
+                    models=args.model,
+                    sources=srcs,
+                    provider_url=args.provider_url.strip() or None,
+                    provider_name=args.provider_name.strip() or "provider_api",
+                    online=bool(args.online),
+                    limit_per_model=limit_val,
+                )
+            return _emit({"ledger_exists": False, **res})
+
+        if (
+            (args.command == "intelligence" and args.intelligence_cmd == "refresh" and args.dry_run)
+            or (args.command == "pricing" and args.pricing_cmd == "refresh" and args.dry_run)
+        ):
+            srcs = [s.strip() for s in args.sources.split(",") if s.strip()]
+            if paths["db"].exists():
+                with Ledger(paths["db"], read_only=True) as ledger:
+                    store = ledger.intelligence()
+                    res = store.refresh_pricing(
+                        policy=policy,
+                        sources=srcs,
+                        provider_url=args.provider_url.strip() or None,
+                        provider_name=args.provider_name.strip() or "provider_api",
+                        online=bool(args.online),
+                        dry_run=True,
+                        force=bool(args.force),
+                        filter_to_known=not bool(args.all_models),
+                        if_stale=bool(args.if_stale),
+                    )
+                    if args.command == "intelligence":
+                        res["status"] = store.intelligence_status()
+                return _emit({"ledger_exists": True, **res})
+            import sqlite3
+            from .intelligence import IntelligenceStore
+            with sqlite3.connect(":memory:") as mem_conn:
+                mem_conn.row_factory = sqlite3.Row
+                store = IntelligenceStore(mem_conn)
+                res = store.refresh_pricing(
+                    policy=policy,
+                    sources=srcs,
+                    provider_url=args.provider_url.strip() or None,
+                    provider_name=args.provider_name.strip() or "provider_api",
+                    online=bool(args.online),
+                    dry_run=True,
+                    force=bool(args.force),
+                    filter_to_known=not bool(args.all_models),
+                    if_stale=bool(args.if_stale),
+                )
+                if args.command == "intelligence":
+                    res["status"] = store.intelligence_status()
+            return _emit({"ledger_exists": False, **res})
+
+        if args.command == "pricing" and args.pricing_cmd == "history":
+            if not paths["db"].exists():
+                return _emit({"ledger_exists": False, "count": 0, "history": []})
+            with Ledger(paths["db"], read_only=True) as ledger:
+                hist = ledger.intelligence().list_price_history(
+                    model_id=args.model, track=args.track, limit=args.limit
+                )
+                return _emit({"ledger_exists": True, "count": len(hist), "history": hist})
+
+        if args.command == "pricing" and args.pricing_cmd == "diff":
+            if not paths["db"].exists():
+                return _emit({"ledger_exists": False, "model_id": args.model, "has_changes": False, "changes": {}})
+            with Ledger(paths["db"], read_only=True) as ledger:
+                return _emit({"ledger_exists": True, **ledger.intelligence().diff_prices(model_id=args.model, track=args.track)})
+
+        if args.command == "pricing" and args.pricing_cmd == "estimate":
+            from .intelligence import compute_cost_breakdown
+            resolved = None
+            price_entry = None
+            track_used = "unknown"
+            if paths["db"].exists():
+                with Ledger(paths["db"], read_only=True) as ledger:
+                    resolved = ledger.intelligence().resolve_effective_price(args.model)
+                    price_entry = resolved.get("effective")
+                    track_used = resolved.get("effective_track", "unknown")
+            if price_entry is None:
+                p_models = ((policy.get("pricing") or {}).get("models") or {}) if isinstance(policy, dict) else {}
+                if args.model in p_models and isinstance(p_models[args.model], dict):
+                    price_entry = p_models[args.model]
+                    track_used = "policy_active_fallback"
+            bd = compute_cost_breakdown(
+                price_entry,
+                input_tokens=args.input_tokens,
+                output_tokens=args.output_tokens,
+                cache_read_tokens=args.cache_read,
+                cache_write_tokens=args.cache_write,
+                reasoning_tokens=args.reasoning,
+            )
+            warnings = (
+                ["policy_active_fallback"]
+                if track_used == "policy_active_fallback"
+                else (resolved.get("warnings", []) if resolved else ["price_unknown"])
+            )
+            return _emit({
+                "model_id": args.model,
+                "effective_track": track_used,
+                "warnings": warnings,
+                **bd,
+            })
+
+        if args.command == "benchmarks" and args.benchmarks_cmd == "compare":
+            m_list = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else None
+            if not paths["db"].exists():
+                return _emit({"ledger_exists": False, "count": 0, "harnesses_seen": [], "harness_warning": False, "rankings": []})
+            with Ledger(paths["db"], read_only=True) as ledger:
+                try:
+                    res = ledger.intelligence().compare_benchmarks(
+                        dimension=args.dimension, models=m_list, harness=args.harness
+                    )
+                except ValueError as exc:
+                    return _emit({"error": "ValueError", "message": str(exc)}, 2)
+                return _emit({"ledger_exists": True, **res})
+
+        if (
+            args.command == "benchmarks"
+            and args.benchmarks_cmd == "refresh"
+            and (args.dry_run or (not args.input and not args.online))
+        ):
+            if args.dry_run and (args.input or args.online):
+                srcs = [s.strip() for s in args.sources.split(",") if s.strip()]
+
+                def _run_bench_preview(store):
+                    out: Dict[str, Any] = {
+                        "staleness": store.benchmark_staleness(stale_days=args.stale_days)
+                    }
+                    if args.input:
+                        payload = _load_json_arg(args.input)
+                        records = payload.get("records") if isinstance(payload, dict) else payload
+                        if not isinstance(records, list):
+                            return {"error": "ValueError", "message": "benchmarks refresh input must be a JSON array or {records:[...]}"}, 2
+                        out["input_preview"] = {"records": len(records), "sample": records[:5]}
+                    if args.online:
+                        out["online_preview"] = store.refresh_benchmarks(
+                            policy=policy,
+                            online=True,
+                            sources=srcs,
+                            dry_run=True,
+                            release=args.release or None,
+                            filter_to_known=not args.all_models,
+                            harness=args.harness,
+                            stale_days=args.stale_days,
+                        )
+                    return out, 0
+
+                if paths["db"].exists():
+                    with Ledger(paths["db"], read_only=True) as ledger:
+                        res_b, rc_b = _run_bench_preview(ledger.intelligence())
+                        return _emit({"ledger_exists": True, **res_b}, rc_b)
+                import sqlite3
+                from .intelligence import IntelligenceStore
+                with sqlite3.connect(":memory:") as mem_conn:
+                    mem_conn.row_factory = sqlite3.Row
+                    res_b, rc_b = _run_bench_preview(IntelligenceStore(mem_conn))
+                return _emit({"ledger_exists": False, **res_b}, rc_b)
+            if not paths["db"].exists():
+                return _emit({"ledger_exists": False, "total_active": 0, "stale_count": 0, "stale_sources": []})
+            with Ledger(paths["db"], read_only=True) as ledger:
+                return _emit({"ledger_exists": True, **ledger.intelligence().benchmark_staleness(stale_days=args.stale_days)})
+
+        if args.command == "models" and getattr(args, "models_cmd", None) == "profile":
+            if not paths["db"].exists():
+                return _emit({"ledger_exists": False, "model_id": args.model, "pricing": {"effective_track": "unknown", "is_unknown": True}})
+            with Ledger(paths["db"], read_only=True) as ledger:
+                try:
+                    prof = ledger.intelligence().build_model_profile(
+                        args.model,
+                        task_class=args.task_class,
+                        role=args.role,
+                        prior_strength=args.prior_strength,
+                        harness=args.harness,
+                        policy=policy,
+                    )
+                except ValueError as exc:
+                    return _emit({"error": "ValueError", "message": str(exc)}, 2)
+                return _emit({"ledger_exists": True, **prof})
+
+        if args.command == "models" and getattr(args, "models_cmd", None) == "recommend":
+            cands = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else None
+            if cands is None or not paths["db"].exists():
+                return _emit({
+                    "ledger_exists": paths["db"].exists(),
+                    "requires_live_models": True,
+                    "task_class": args.task_class,
+                    "role": args.role,
+                    "recommended": None,
+                    "ranked": [],
+                    "excluded": [],
+                })
+            with Ledger(paths["db"], read_only=True) as ledger:
+                try:
+                    rec = ledger.intelligence().recommend_models(
+                        task_class=args.task_class,
+                        role=args.role,
+                        candidates=cands,
+                        policy=policy,
+                        mode=args.mode,
+                        est_input_tokens=args.est_input,
+                        est_output_tokens=args.est_output,
+                        min_score=args.min_score,
+                        prior_strength=args.prior_strength,
+                        available_models=cands,
+                        harness=args.harness,
+                    )
+                except ValueError as exc:
+                    return _emit({"error": "ValueError", "message": str(exc)}, 2)
+                rec["requires_live_models"] = True
+                return _emit({"ledger_exists": True, **rec})
+
         if args.command == "models":
             avail_rank = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else []
+            if getattr(args, "funnel", False):
+                f_models = avail_rank if avail_rank else None
+                if not paths["db"].exists():
+                    fstats = {
+                        mid: {
+                            "candidate_count": 0,
+                            "available_count": 0,
+                            "excluded_count": 0,
+                            "eligible_count": 0,
+                            "recommended_count": 0,
+                            "called_count": 0,
+                            "verified_pass_count": 0,
+                            "exclusion_reasons": {},
+                        }
+                        for mid in (f_models or [])
+                    }
+                    return _emit({
+                        "ledger_exists": False,
+                        "models": fstats,
+                        "synthetic_tasks_excluded": 0,
+                        "task_class": args.task_class,
+                        "role": args.role,
+                    })
+                with Ledger(paths["db"], read_only=True) as ledger:
+                    res_f = ledger.build_model_funnel(
+                        model_ids=f_models, task_class=args.task_class, role=args.role
+                    )
+                    return _emit({"ledger_exists": True, **res_f})
             if not paths["db"].exists():
                 if args.rank:
                     return _emit(_build_model_rankings(
@@ -1450,6 +2008,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         ref_output_tokens=args.output_tokens,
                         model_tiers=cfg.get("model_tiers"),
                         role_denylist=cfg.get("role_denylist"),
+                        intelligence_store=ledger.intelligence(),
                     ))
             if args.performance:
                 return _emit({"models": profiles})
@@ -1477,15 +2036,27 @@ def main(argv: Optional[List[str]] = None) -> int:
                 } for mid, p in profiles.items()},
             })
 
-        # experience add, sample record, autonomy record, and manual policy updates must never bootstrap a ledger: require an initialized, healthy ledger first.
+        if args.command == "route" and not args.record:
+            if paths["db"].exists():
+                with Ledger(paths["db"], read_only=True) as ro_ledger:
+                    return _execute_route_command(args, policy, policy_warning, paths, ledger=ro_ledger)
+            return _execute_route_command(args, policy, policy_warning, paths, ledger=None)
+
+        # experience add, sample record, autonomy record, route --record, and manual policy updates must never bootstrap a ledger: require an initialized, healthy ledger first.
         if (
             (args.command == "experience" and args.experience_cmd == "add")
             or (args.command == "sample" and args.sample_cmd in ("begin", "record"))
             or (args.command == "autonomy" and args.autonomy_cmd == "record")
             or (args.command == "telemetry" and args.telemetry_cmd in ("import", "reconcile"))
+            or (args.command == "intelligence" and (args.intelligence_cmd in ("discover", "map") or (args.intelligence_cmd == "refresh" and not args.dry_run)))
+            or (args.command == "pricing" and (args.pricing_cmd in ("set", "rollback", "approve") or (args.pricing_cmd == "refresh" and not args.dry_run)))
+            or (args.command == "benchmarks" and (args.benchmarks_cmd == "import" or (args.benchmarks_cmd == "refresh" and not args.dry_run and (bool(args.input) or args.online))))
             or (args.command == "policy" and args.policy_cmd in ("set-pricing", "set-tiers", "set-role-denylist", "set-autonomy-mode"))
+            or (args.command == "route" and args.record)
         ) and authoritative_policy is None:
-            if args.command == "experience":
+            if args.command == "route":
+                action_label = "recording route decisions"
+            elif args.command == "experience":
                 action_label = "recording experiences"
             elif args.command == "sample":
                 action_label = "recording samples"
@@ -1493,6 +2064,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 action_label = "recording autonomy decisions"
             elif args.command == "telemetry":
                 action_label = "importing or reconciling telemetry"
+            elif args.command in ("intelligence", "pricing", "benchmarks"):
+                action_label = f"updating {args.command}"
             elif args.policy_cmd == "set-tiers":
                 action_label = "updating model tiers"
             elif args.policy_cmd == "set-role-denylist":
@@ -1529,67 +2102,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         with Ledger(paths["db"]) as ledger:
             if args.command == "route":
-                task = _task_from_dict(_load_json_arg(args.input))
-                models = [m.strip() for m in args.models.split(",") if m.strip()]
-                decision = route_task(
-                    task,
-                    policy,
-                    available_models=models,
-                    ledger=ledger,
-                    include_scheduler=bool(args.explain or args.record),
-                )
-                if args.record:
-                    meta_to_store = dict(task.metadata) if isinstance(task.metadata, dict) else {}
-                    if decision.decision_snapshot:
-                        meta_to_store["decision_snapshot"] = decision.decision_snapshot
-                    ledger.record_task(
-                        task_id=task.task_id,
-                        task_class=task.task_class,
-                        summary=task.summary,
-                        risk_level=task.risk_level,
-                        reversible=task.reversible,
-                        mode=task.mode,
-                        budget_mode=task.budget_mode,
-                        task_budget_usd=decision.budget_plan.get("task_budget_usd"),
-                        max_calls=int(decision.budget_plan["max_calls"]),
-                        execution_path=decision.execution_path,
-                        deliberation_level=decision.deliberation_level,
-                        policy_version=decision.policy_version,
-                        system_mode=decision.system_mode,
-                        candidate_models=decision.candidate_models,
-                        excluded_models=decision.excluded_models,
-                        selection_probabilities=decision.selection_probabilities,
-                        is_exploration=decision.is_exploration,
-                        metadata=meta_to_store,
-                    )
-                if args.compact:
-                    scheduler_info = decision.phase_plan.get("scheduler")
-                    out = {
-                        "task_id": decision.task_id,
-                        "execution_path": decision.execution_path,
-                        "execution_allowed": decision.execution_allowed,
-                        "deliberation_level": decision.deliberation_level,
-                        "roles": decision.roles,
-                        "selected_models": decision.selected_models,
-                        "excluded_models": decision.excluded_models,
-                        "warnings": decision.warnings,
-                        "reason": decision.reason,
-                        "requires_authorization": decision.requires_authorization,
-                        "budget_mode": decision.budget_plan.get("budget_mode", task.budget_mode),
-                        "scheduler_mode": (
-                            scheduler_info.get("mode") if isinstance(scheduler_info, dict) else None
-                        ),
-                    }
-                else:
-                    out = decision.to_dict()
-                    if args.explain:
-                        out["explanation"] = decision.phase_plan.get("scheduler", {"status": "not_applicable"})
-                    else:
-                        for item in out["phase_plan"].get("scheduler", {}).get("assignments", []):
-                            item.pop("options_considered", None)
-                if policy_warning:
-                    out["policy_warning"] = policy_warning
-                return _emit(out, 0 if decision.execution_allowed else 2)
+                return _execute_route_command(args, policy, policy_warning, paths, ledger=ledger)
 
             if args.command == "budget":
                 if args.budget_cmd == "status":
@@ -2236,6 +2749,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                 except ValueError as exc:
                     return _emit({"error": "ValueError", "message": str(exc)}, 2)
+                result["recommendation_alignment"] = ledger.summarize_recommendation_alignment(
+                    result["task_id"]
+                )
                 return _emit(result)
 
             if args.command == "telemetry" and args.telemetry_cmd == "import":
@@ -2280,6 +2796,163 @@ def main(argv: Optional[List[str]] = None) -> int:
                 except ValueError as exc:
                     return _emit({"error": "ValueError", "message": str(exc)}, 2)
                 return _emit(res)
+
+            if args.command == "intelligence" and args.intelligence_cmd == "discover":
+                with ledger.transaction():
+                    res = ledger.intelligence().discover_models(policy=policy)
+                return _emit(res)
+
+            if args.command == "intelligence" and args.intelligence_cmd == "map":
+                if (
+                    args.upstream_model is None
+                    and args.canonical_alias is None
+                    and args.provider is None
+                    and not args.notes
+                ):
+                    return _emit(
+                        {
+                            "error": "ValueError",
+                            "message": "Provide at least one of --upstream-model, --canonical-alias, --provider, or --notes.",
+                        },
+                        2,
+                    )
+                try:
+                    with ledger.transaction():
+                        res = ledger.intelligence().set_model_mapping(
+                            args.model,
+                            upstream_model=args.upstream_model,
+                            canonical_alias=args.canonical_alias,
+                            provider=args.provider,
+                            notes=args.notes,
+                        )
+                except ValueError as exc:
+                    return _emit({"error": "ValueError", "message": str(exc)}, 2)
+                return _emit(res)
+
+            if args.command == "intelligence" and args.intelligence_cmd == "refresh":
+                srcs = [s.strip() for s in args.sources.split(",") if s.strip()]
+                with ledger.transaction():
+                    res = ledger.intelligence().refresh_pricing(
+                        policy=policy,
+                        sources=srcs,
+                        provider_url=args.provider_url.strip() or None,
+                        provider_name=args.provider_name.strip() or "provider_api",
+                        online=bool(args.online),
+                        dry_run=bool(args.dry_run),
+                        force=bool(args.force),
+                        filter_to_known=not bool(args.all_models),
+                        if_stale=bool(args.if_stale),
+                    )
+                    res["status"] = ledger.intelligence().intelligence_status()
+                return _emit(res)
+
+            if args.command == "pricing" and args.pricing_cmd == "set":
+                payload = _load_json_arg(args.input)
+                if not isinstance(payload, dict):
+                    return _emit({"error": "ValueError", "message": "pricing set input must be a JSON object"}, 2)
+                try:
+                    with ledger.transaction():
+                        res = ledger.intelligence().record_price_version(
+                            model_id=args.model,
+                            track=args.track,
+                            source_priority=args.priority,
+                            source_name=args.source,
+                            source_url=payload.get("source_url"),
+                            currency=payload.get("currency") or "USD",
+                            fx_rate_cny_per_usd=payload.get("fx_rate_cny_per_usd"),
+                            input_per_1m_usd=payload.get("input_per_1m_usd"),
+                            output_per_1m_usd=payload.get("output_per_1m_usd"),
+                            cache_read_per_1m_usd=payload.get("cache_read_per_1m_usd"),
+                            cache_write_per_1m_usd=payload.get("cache_write_per_1m_usd"),
+                            reasoning_per_1m_usd=payload.get("reasoning_per_1m_usd"),
+                            long_context_tiers=payload.get("long_context_tiers") if isinstance(payload.get("long_context_tiers"), list) else None,
+                            raw_payload=payload.get("raw_payload") if isinstance(payload.get("raw_payload"), dict) else {},
+                            effective_at=payload.get("effective_at"),
+                            is_locked=bool(args.lock),
+                            force=bool(args.force),
+                        )
+                except ValueError as exc:
+                    return _emit({"error": "ValueError", "message": str(exc)}, 2)
+                return _emit(res)
+
+            if args.command == "pricing" and args.pricing_cmd == "refresh":
+                srcs = [s.strip() for s in args.sources.split(",") if s.strip()]
+                with ledger.transaction():
+                    res = ledger.intelligence().refresh_pricing(
+                        policy=policy,
+                        sources=srcs,
+                        provider_url=args.provider_url.strip() or None,
+                        provider_name=args.provider_name.strip() or "provider_api",
+                        online=bool(args.online),
+                        dry_run=bool(args.dry_run),
+                        force=bool(args.force),
+                        filter_to_known=not bool(args.all_models),
+                        if_stale=bool(args.if_stale),
+                    )
+                return _emit(res)
+
+            if args.command == "pricing" and args.pricing_cmd == "rollback":
+                try:
+                    with ledger.transaction():
+                        res = ledger.intelligence().rollback_price_version(
+                            model_id=args.model, track=args.track, target_version=args.version
+                        )
+                except ValueError as exc:
+                    return _emit({"error": "ValueError", "message": str(exc)}, 2)
+                return _emit(res)
+
+            if args.command == "pricing" and args.pricing_cmd == "approve":
+                try:
+                    with ledger.transaction():
+                        res = ledger.intelligence().approve_price_version(
+                            model_id=args.model, track=args.track, version=args.version
+                        )
+                except ValueError as exc:
+                    return _emit({"error": "ValueError", "message": str(exc)}, 2)
+                return _emit(res)
+
+            if args.command == "benchmarks" and args.benchmarks_cmd == "import":
+                payload = _load_json_arg(args.input)
+                records = payload.get("records") if isinstance(payload, dict) else payload
+                if not isinstance(records, list):
+                    return _emit({"error": "ValueError", "message": "benchmarks import input must be a JSON array or {records:[...]}"}, 2)
+                try:
+                    with ledger.transaction():
+                        res = ledger.intelligence().import_benchmarks(records)
+                except ValueError as exc:
+                    return _emit({"error": "ValueError", "message": str(exc)}, 2)
+                return _emit(res)
+
+            if args.command == "benchmarks" and args.benchmarks_cmd == "refresh" and not args.dry_run and (args.input or args.online):
+                srcs = [s.strip() for s in args.sources.split(",") if s.strip()]
+                try:
+                    with ledger.transaction():
+                        store = ledger.intelligence()
+                        if args.input:
+                            payload = _load_json_arg(args.input)
+                            records = payload.get("records") if isinstance(payload, dict) else payload
+                            if not isinstance(records, list):
+                                return _emit({"error": "ValueError", "message": "benchmarks refresh input must be a JSON array or {records:[...]}"}, 2)
+                            imp = store.import_benchmarks(records)
+                            imp["staleness"] = store.benchmark_staleness(stale_days=args.stale_days)
+                            if not args.online:
+                                return _emit(imp)
+                        out_online = store.refresh_benchmarks(
+                            policy=policy,
+                            online=True,
+                            sources=srcs,
+                            dry_run=False,
+                            release=args.release or None,
+                            filter_to_known=not args.all_models,
+                            harness=args.harness,
+                            stale_days=args.stale_days,
+                        )
+                        if args.input:
+                            out_online["input_import"] = imp
+                        out_online["tables_initialized"] = True
+                except ValueError as exc:
+                    return _emit({"error": "ValueError", "message": str(exc)}, 2)
+                return _emit(out_online)
 
             if args.command == "experience":
                 if args.experience_cmd == "add":

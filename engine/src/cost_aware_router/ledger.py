@@ -30,6 +30,11 @@ from .budget import (
     reservation_action_on_status,
     validate_reservation_request,
 )
+from .intelligence import (
+    INTELLIGENCE_SCHEMA_SQL,
+    IntelligenceStore,
+    migrate_intelligence_columns,
+)
 from .models import (
     AGENT_ROLES,
     AUTONOMY_LEVELS,
@@ -456,7 +461,7 @@ CREATE TABLE IF NOT EXISTS host_telemetry_events (
 CREATE INDEX IF NOT EXISTS idx_host_tel_thread ON host_telemetry_events(thread_id);
 CREATE INDEX IF NOT EXISTS idx_host_tel_type ON host_telemetry_events(event_type);
 
-"""
+""" + INTELLIGENCE_SCHEMA_SQL
 
 # Never attach a foreign key to a legacy table before its primary key is migrated.
 OBSERVATIONS_SQL = """
@@ -714,6 +719,8 @@ class Ledger:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_experiences_model ON experiences(model_id);"
             )
+        migrate_intelligence_columns(self._conn)
+        IntelligenceStore(self._conn).backfill_model_kinds()
         current_ver = self._conn.execute("PRAGMA user_version;").fetchone()[0]
         if current_ver < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
@@ -1009,6 +1016,58 @@ class Ledger:
             raise BudgetError(f"task_budget_usd must be a finite non-negative number (got {task_budget_usd!r})")
         now = utc_now_iso()
         with self.transaction():
+            existing_row = self._conn.execute(
+                "SELECT task_budget_usd, candidate_models_json, excluded_models_json, "
+                "selection_probabilities_json, is_exploration, metadata_json FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if existing_row is not None:
+                is_partial_update = (
+                    metadata is None
+                    and candidate_models is None
+                    and excluded_models is None
+                    and selection_probabilities is None
+                )
+                try:
+                    old_meta = json.loads(existing_row["metadata_json"] or "{}")
+                    if not isinstance(old_meta, dict):
+                        old_meta = {}
+                except json.JSONDecodeError:
+                    old_meta = {}
+                if metadata is None:
+                    merged_meta = dict(old_meta)
+                else:
+                    merged_meta = {**old_meta, **metadata}
+                    old_devs = old_meta.get("dispatch_deviations")
+                    new_devs = metadata.get("dispatch_deviations")
+                    if isinstance(old_devs, list) or isinstance(new_devs, list):
+                        by_cid: Dict[str, Dict[str, Any]] = {}
+                        for entry in list(old_devs or []) + list(new_devs or []):
+                            if isinstance(entry, dict) and entry.get("call_id"):
+                                by_cid[str(entry["call_id"])] = entry
+                        if by_cid:
+                            merged_meta["dispatch_deviations"] = [by_cid[c] for c in sorted(by_cid)]
+                metadata = merged_meta
+
+                def _merge_json_col(param_val: Any, raw_old: Any, default_val: Any) -> Any:
+                    if param_val is not None:
+                        return param_val
+                    if raw_old:
+                        try:
+                            return json.loads(raw_old)
+                        except json.JSONDecodeError:
+                            pass
+                    return default_val
+
+                candidate_models = _merge_json_col(candidate_models, existing_row["candidate_models_json"], [])
+                excluded_models = _merge_json_col(excluded_models, existing_row["excluded_models_json"], {})
+                selection_probabilities = _merge_json_col(
+                    selection_probabilities, existing_row["selection_probabilities_json"], {}
+                )
+                if task_budget_usd is None and existing_row["task_budget_usd"] is not None:
+                    task_budget_usd = existing_row["task_budget_usd"]
+                if is_partial_update and existing_row["is_exploration"] is not None:
+                    is_exploration = bool(existing_row["is_exploration"])
             self._conn.execute(
                 """
                 INSERT INTO tasks (
@@ -3459,6 +3518,7 @@ class Ledger:
 
         # Validate attempts before touching DB
         prepared_attempts: List[Dict[str, Any]] = []
+        dev_entries: List[Dict[str, Any]] = []
         for idx, att in enumerate(attempts_list):
             if not isinstance(att, dict):
                 raise ValueError(f"attempts[{idx}] must be an object")
@@ -3472,6 +3532,14 @@ class Ledger:
             model_id = str(att.get("model_id") or "unknown").strip()
             if not is_valid_experience_model_id(model_id):
                 raise ValueError(f"attempts[{idx}].model_id is invalid: {model_id!r}")
+            dev_reason = att.get("deviation_reason")
+            if dev_reason is not None:
+                r_str = str(dev_reason).strip()
+                if r_str:
+                    assert_no_secret(r_str, f"attempts[{idx}].deviation_reason")
+                    dev_entries.append(
+                        {"call_id": call_id, "model_id": model_id, "role": role, "reason": r_str}
+                    )
             allowed_statuses = CALL_STATUSES
             status = str(att.get("status") or "").strip()
             if status not in allowed_statuses:
@@ -3624,6 +3692,14 @@ class Ledger:
                 (task_id,),
             ).fetchone()
             if existing_task is None:
+                meta_for_new = dict(metadata)
+                if dev_entries:
+                    by_cid_new: Dict[str, Dict[str, Any]] = {}
+                    for entry in dev_entries:
+                        by_cid_new[str(entry["call_id"])] = entry
+                    meta_for_new["dispatch_deviations"] = [
+                        by_cid_new[c] for c in sorted(by_cid_new)
+                    ]
                 self.record_task(
                     task_id=task_id,
                     task_class=task_class,
@@ -3639,7 +3715,7 @@ class Ledger:
                     execution_path=task.get("execution_path"),
                     deliberation_level=task.get("deliberation_level"),
                     candidate_models=candidate_models,
-                    metadata=metadata,
+                    metadata=meta_for_new,
                 )
             else:
                 if str(existing_task["task_class"]) != task_class:
@@ -3667,6 +3743,17 @@ class Ledger:
                 for k, v in metadata.items():
                     if k not in merged_meta:
                         merged_meta[k] = v
+                if dev_entries or isinstance(existing_meta.get("dispatch_deviations"), list):
+                    by_cid_old: Dict[str, Dict[str, Any]] = {}
+                    for entry in (existing_meta.get("dispatch_deviations") or []):
+                        if isinstance(entry, dict) and entry.get("call_id"):
+                            by_cid_old[str(entry["call_id"])] = entry
+                    for entry in dev_entries:
+                        by_cid_old[str(entry["call_id"])] = entry
+                    if by_cid_old:
+                        merged_meta["dispatch_deviations"] = [
+                            by_cid_old[c] for c in sorted(by_cid_old)
+                        ]
                 try:
                     existing_cands = json.loads(existing_task["candidate_models_json"]) if existing_task["candidate_models_json"] else []
                 except json.JSONDecodeError:
@@ -3900,6 +3987,183 @@ class Ledger:
             "attributions_skipped_reasons": attribution_skipped_reasons,
             "missing_autonomy_decisions": missing_autonomy,
             "pending_checkpoint_closed": pending_closed,
+        }
+
+    def summarize_recommendation_alignment(self, task_id: str) -> Dict[str, Any]:
+        """Read-only comparison of recommended models vs actual non-orchestrator calls."""
+        tid = str(task_id)
+        row = self._conn.execute(
+            "SELECT metadata_json FROM tasks WHERE task_id = ?", (tid,)
+        ).fetchone()
+        if row is None:
+            return {
+                "task_id": tid,
+                "matched": False,
+                "recommended_models": [],
+                "actual_models": [],
+                "deviations": [],
+                "deviation_count": 0,
+                "reason": "task_not_found",
+            }
+        try:
+            meta = json.loads(row["metadata_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except json.JSONDecodeError:
+            meta = {}
+        snap = meta.get("decision_snapshot") if isinstance(meta.get("decision_snapshot"), dict) else {}
+        recommended = (
+            snap.get("recommended_models")
+            or snap.get("selected_models")
+            or [m for _, m in (snap.get("role_assignments") or []) if m]
+        )
+        recommended = [str(m) for m in recommended if m]
+        actual = [
+            str(r[0])
+            for r in self._conn.execute(
+                "SELECT DISTINCT model_id FROM calls WHERE task_id = ? AND role != 'orchestrator' ORDER BY model_id",
+                (tid,),
+            ).fetchall()
+        ]
+        raw_devs = meta.get("dispatch_deviations")
+        by_cid: Dict[str, Dict[str, Any]] = {}
+        if isinstance(raw_devs, list):
+            for d in raw_devs:
+                if isinstance(d, dict) and d.get("call_id"):
+                    by_cid[str(d["call_id"])] = {
+                        "call_id": str(d.get("call_id") or ""),
+                        "model_id": d.get("model_id"),
+                        "role": d.get("role"),
+                        "reason": d.get("reason"),
+                    }
+        devs = [by_cid[c] for c in sorted(by_cid)]
+        matched = (
+            not devs
+            and bool(recommended or actual)
+            and sorted(set(actual)) == sorted(set(recommended))
+        )
+        return {
+            "task_id": tid,
+            "matched": matched,
+            "recommended_models": recommended,
+            "actual_models": actual,
+            "deviations": devs,
+            "deviation_count": len(devs),
+        }
+
+    def build_model_funnel(
+        self,
+        model_ids: Optional[Sequence[str]] = None,
+        task_class: Optional[str] = None,
+        role: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read-only model funnel from candidate -> available -> eligible -> recommended -> called -> verified pass."""
+        funnel_keys = (
+            "candidate_count",
+            "available_count",
+            "excluded_count",
+            "eligible_count",
+            "recommended_count",
+            "called_count",
+            "verified_pass_count",
+        )
+        target_ids = [str(m) for m in model_ids if str(m)] if model_ids is not None else None
+        stats: Dict[str, Dict[str, Any]] = {}
+
+        def _ensure(mid: str) -> Dict[str, Any]:
+            if mid not in stats:
+                stats[mid] = {**{k: 0 for k in funnel_keys}, "exclusion_reasons": {}}
+            return stats[mid]
+
+        if target_ids is not None:
+            for mid in target_ids:
+                _ensure(mid)
+
+        query = "SELECT task_id, candidate_models_json, excluded_models_json, metadata_json FROM tasks"
+        params: List[Any] = []
+        if task_class is not None:
+            query += " WHERE task_class = ?"
+            params.append(task_class)
+
+        valid_task_ids: set = set()
+        synthetic_excluded = 0
+        for trow in self._conn.execute(query, params).fetchall():
+            try:
+                meta = json.loads(trow["metadata_json"] or "{}")
+                if not isinstance(meta, dict):
+                    meta = {}
+            except json.JSONDecodeError:
+                meta = {}
+            if meta.get("is_synthetic") or meta.get("sample_kind") in SYNTHETIC_SAMPLE_KINDS:
+                synthetic_excluded += 1
+                continue
+            tid = str(trow["task_id"])
+            valid_task_ids.add(tid)
+            try:
+                cands = json.loads(trow["candidate_models_json"] or "[]") or []
+            except json.JSONDecodeError:
+                cands = []
+            try:
+                excl_raw = json.loads(trow["excluded_models_json"] or "{}") or {}
+                excl = excl_raw if isinstance(excl_raw, dict) else {}
+            except json.JSONDecodeError:
+                excl = {}
+            snap = meta.get("decision_snapshot") if isinstance(meta.get("decision_snapshot"), dict) else {}
+            avail = snap.get("available_models") if isinstance(snap.get("available_models"), list) else cands
+            rec_list = (
+                snap.get("recommended_models")
+                or snap.get("selected_models")
+                or [m for _, m in (snap.get("role_assignments") or []) if m]
+            )
+            cand_set = {str(m) for m in cands}
+            avail_set = {str(m) for m in avail}
+            rec_set = {str(m) for m in rec_list if m}
+
+            seen_mids = set(cand_set) | set(excl.keys()) | avail_set | rec_set
+            for mid in seen_mids:
+                if target_ids is not None and mid not in target_ids:
+                    continue
+                st = _ensure(mid)
+                if mid in cand_set:
+                    st["candidate_count"] += 1
+                if mid in avail_set:
+                    st["available_count"] += 1
+                if mid in excl:
+                    st["excluded_count"] += 1
+                    rsn = str(excl[mid])
+                    st["exclusion_reasons"][rsn] = st["exclusion_reasons"].get(rsn, 0) + 1
+                if mid in cand_set and mid not in excl:
+                    st["eligible_count"] += 1
+                if mid in rec_set:
+                    st["recommended_count"] += 1
+
+        verified_pairs: set = set()
+        call_rows = self._conn.execute(
+            "SELECT c.task_id, c.model_id, c.role, o.status AS o_status, o.verification_type AS o_vtype "
+            "FROM calls c LEFT JOIN outcomes o ON o.task_id = c.task_id"
+        ).fetchall()
+        for crow in call_rows:
+            tid = str(crow["task_id"])
+            mid = str(crow["model_id"])
+            c_role = str(crow["role"])
+            if tid not in valid_task_ids or c_role == "orchestrator":
+                continue
+            if role is not None and c_role != role:
+                continue
+            if mid not in stats:
+                continue
+            stats[mid]["called_count"] += 1
+            if crow["o_status"] == "pass" and crow["o_vtype"] in ("deterministic", "human"):
+                pair = (tid, mid)
+                if pair not in verified_pairs:
+                    verified_pairs.add(pair)
+                    stats[mid]["verified_pass_count"] += 1
+
+        return {
+            "models": stats,
+            "synthetic_tasks_excluded": synthetic_excluded,
+            "task_class": task_class,
+            "role": role,
         }
 
     @staticmethod
@@ -4597,6 +4861,7 @@ class Ledger:
 
         links_applied = 0
         calls_enriched = 0
+        multi_turn_warnings: List[Dict[str, Any]] = []
         with self.transaction():
             for item in link_items:
                 tid = str(item.get("thread_id") or "").strip()
@@ -4636,6 +4901,16 @@ class Ledger:
                     tsum = thread_idx.get(tid)
                     if not tsum:
                         continue
+                    if int(tsum.get("turn_count") or 0) > 1 or int(tsum.get("completions_with_usage") or 0) > 1:
+                        multi_turn_warnings.append(
+                            {
+                                "thread_id": tid,
+                                "call_id": call_id,
+                                "turn_count": int(tsum.get("turn_count") or 0),
+                                "completions_with_usage": int(tsum.get("completions_with_usage") or 0),
+                                "note": "thread_aggregate_filled_into_single_call",
+                            }
+                        )
                     crow = self._conn.execute(
                         "SELECT input_tokens, output_tokens, cached_tokens, latency_ms, notes "
                         "FROM calls WHERE call_id = ?",
@@ -4674,8 +4949,13 @@ class Ledger:
             "table_exists": True,
             "links_applied": links_applied,
             "calls_enriched": calls_enriched,
+            "multi_turn_warnings": multi_turn_warnings,
             "summary": summary,
         }
+
+    def intelligence(self) -> IntelligenceStore:
+        """Return an IntelligenceStore bound to this Ledger connection."""
+        return IntelligenceStore(self._conn)
 
     def _autonomy_decisions_table_exists(self) -> bool:
         return (

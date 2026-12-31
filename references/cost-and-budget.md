@@ -46,6 +46,26 @@ Rules:
 - Do **not** invoke multiple extra models solely to hunt for the cheapest option when pricing is unknown.
 - When quality is expected to be comparable and risk is unchanged, prefer fewer calls, lower context duplication, and simpler paths.
 
+### Six-value `price_origin` precedence and strict budgets
+
+Dual-track resolution (`resolve_effective_price` / `resolve_route_pricing` in `intelligence.py`, also used by `route_task` via `merge_policy_only_pricing` and `models recommend`) labels every resolved price with `price_origin`:
+
+| `price_origin` | Meaning | Precedence |
+|---|---|---|
+| `channel_locked` | Locked, non-`policy_active` channel price | 1 (highest) |
+| `channel` | Non-`policy_active` channel price — **even if expired** (`is_stale: true`, `channel_price_stale` warning) | 2 |
+| `policy_mirror` | Channel price synced from `policy_active` and matching current policy `pricing.models` entry | 3 |
+| `policy` | Current active policy `pricing.models` entry (wins immediately over a stale `policy_mirror` whose rates differ from the updated policy) | 4 |
+| `reference` | Public/upstream reference listing (`using_reference_price_not_channel` warning; may use unique bare-name fallback on explicit upstream alias) | 5 |
+| `unknown` | No usable rate (`is_unknown: true`, `price_unknown` warning); missing rates stay `None`, never `0` | 6 (lowest) |
+
+Key rules:
+- An expired real `channel` or `channel_locked` price **never** falls back to a `reference` price. When a newer `channel` version sits in `pending_review` or `quarantined`, resolution adds `newer_channel_price_pending_review` to `warnings`.
+- **Strict budget (`budget_mode="strict"`)** accepts only non-stale rates (`is_stale` false, non-null input & output rates) whose `price_origin` is `channel_locked`, `channel`, `policy`, or `policy_mirror` (`has_trusted_strict_price`). `reference` and `unknown` prices are rejected (`no_trusted_price_for_strict_budget` exclusion).
+- When all candidates are excluded by strict price checks, `route` keeps `selected_models: []` and `execution_allowed: false` (exit code `2`) but preserves the price-gated models in `proposed_models` and `decision_snapshot.recommended_models` for audit.
+- **Approving pending/quarantined prices:** `car pricing approve --model <id> --track channel|reference --version <v>` activates a `pending_review` or `quarantined` version (requires an initialized ledger; exits `2` otherwise or if the version does not exist). It marks the previous active version `superseded`, refreshes `expires_at` only for unlocked entries whose TTL expired, and **retains `anomaly_flags`** on the approved record. It never approves itself automatically; `intelligence status` surfaces `pending_review_price_items` and `quarantined_price_items` so reviewers know what awaits a decision. `--force` on `pricing set` remains the explicit override when writing new rates.
+- **Cold-start exploration cap:** bounded cold-start exploration (`cold_start_exploration_max_extra_usd`, default `0.05` USD) only considers candidate pools whose estimated price spread is `<=` this cap, in addition to all eligibility gates (see `routing-strategies.md` / `SKILL.md`).
+
 ## 4. Parallel ROI Check
 
 "Can be parallelized" does not mean "should use parallel subagents."

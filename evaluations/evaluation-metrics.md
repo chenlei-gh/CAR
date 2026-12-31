@@ -30,6 +30,13 @@ Include retries, orchestration, context copying, integration, and verification c
 
 Only report metrics backed by actual observations. Leave unavailable billing or timing fields as `unknown`.
 
+### Recommendation alignment and the model funnel (implemented, engine-verified)
+
+- **Alignment (`Ledger.summarize_recommendation_alignment(task_id)` / `recommendation_alignment` in `sample record`):** compares `decision_snapshot.recommended_models` (falling back to `selected_models` or `role_assignments`) with distinct `calls.model_id` where `role != 'orchestrator'`. `matched` is true only when `dispatch_deviations` is empty and sorted `actual` equals sorted `recommended`. Explicit attempt-level `deviation_reason` entries (stored in `metadata_json.dispatch_deviations`, merged by `call_id`) explain each departure.
+- **Per-model funnel (`Ledger.build_model_funnel` / `car models --funnel`):** reports `candidate_count`, `available_count`, `excluded_count` (+ `exclusion_reasons`), `eligible_count`, `recommended_count`, `called_count` (excludes `orchestrator` and filters by `--role` if given), and `verified_pass_count` (deduplicated per `(task_id, model_id)` for `status='pass'` with `deterministic`/`human` verification). Tasks marked `is_synthetic` or with synthetic `sample_kind` (`test`/`benchmark`/`rehearsal`) are skipped and counted in `synthetic_tasks_excluded`.
+- **Interpretation rule:** a model with `recommended_count == 0` and non-empty `exclusion_reasons` was filtered by constraints/tiers/health/price, not ignored by chance. Low usage alone never justifies brand quotas, mention-based bonuses, or exploration on high-risk tasks.
+- **Exploration and coordination honesty:** bounded cold-start exploration is allowed only in `adaptive` + `low` risk + `reversible` + `deterministic_check_sufficient=True` + D0 non-core role + `price_spread <= cold_start_exploration_max_extra_usd` (default `0.05`) + `exploration_rate` draw (policy validation enforces `exploration_rate` in `[0, 0.3]`). `voi_assessment.economics` and `coordination.voi_economics` carry `estimated_not_measured` and must never be reported as measured cost/time savings.
+
 ## 3. Lightweight In-Session Decision Log
 
 Keep a brief log only for non-trivial tasks when helpful:
@@ -58,6 +65,8 @@ Separate task-specific observations from general model capability; do not overfi
 | Automatic parent-model switching | Not exposed by current Zed skill/tool contract |
 
 ## 5. P2 Roadmap (Implement Only After Prerequisites Are Met)
+
+See the [CAR implementation roadmap](../ROADMAP.md) for sequencing, rollout gates, and end-to-end acceptance criteria.
 
 | Capability | Prerequisite |
 |---|---|
