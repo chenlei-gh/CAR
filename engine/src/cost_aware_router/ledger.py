@@ -3676,6 +3676,8 @@ class Ledger:
         attrs_inserted = 0
         attrs_skipped_duplicate = 0
         attribution_skipped_reasons: List[Dict[str, Any]] = []
+        bypassed_route = False
+        warnings: List[str] = []
 
         def _cost_matches(existing_cost: Any, new_cost: Any) -> bool:
             if new_cost is None:
@@ -3693,6 +3695,12 @@ class Ledger:
             ).fetchone()
             if existing_task is None:
                 meta_for_new = dict(metadata)
+                has_decision_snapshot = (
+                    isinstance(meta_for_new.get("decision_snapshot"), dict)
+                    and bool(meta_for_new.get("decision_snapshot"))
+                )
+                bypassed_route = not has_decision_snapshot
+                meta_for_new["bypassed_route"] = bypassed_route
                 if dev_entries:
                     by_cid_new: Dict[str, Dict[str, Any]] = {}
                     for entry in dev_entries:
@@ -3743,6 +3751,12 @@ class Ledger:
                 for k, v in metadata.items():
                     if k not in merged_meta:
                         merged_meta[k] = v
+                has_decision_snapshot = (
+                    isinstance(merged_meta.get("decision_snapshot"), dict)
+                    and bool(merged_meta.get("decision_snapshot"))
+                )
+                bypassed_route = not has_decision_snapshot
+                merged_meta["bypassed_route"] = bypassed_route
                 if dev_entries or isinstance(existing_meta.get("dispatch_deviations"), list):
                     by_cid_old: Dict[str, Dict[str, Any]] = {}
                     for entry in (existing_meta.get("dispatch_deviations") or []):
@@ -3975,6 +3989,13 @@ class Ledger:
                     self.save_checkpoint(ck_key, task_id, "closed", closed_payload)
                     pending_closed = True
 
+        if bypassed_route:
+            warnings.append(
+                f"Task '{task_id}' has no persisted decision_snapshot (car route --record appears "
+                "to have been bypassed before dispatch); route replay and recommendation funnel "
+                "stats will omit this task."
+            )
+
         return {
             "task_id": task_id,
             "calls_inserted": calls_inserted,
@@ -3987,6 +4008,8 @@ class Ledger:
             "attributions_skipped_reasons": attribution_skipped_reasons,
             "missing_autonomy_decisions": missing_autonomy,
             "pending_checkpoint_closed": pending_closed,
+            "bypassed_route": bypassed_route,
+            "warnings": warnings,
         }
 
     def summarize_recommendation_alignment(self, task_id: str) -> Dict[str, Any]:
@@ -4087,6 +4110,8 @@ class Ledger:
 
         valid_task_ids: set = set()
         synthetic_excluded = 0
+        tasks_with_snapshot = 0
+        tasks_without_snapshot = 0
         for trow in self._conn.execute(query, params).fetchall():
             try:
                 meta = json.loads(trow["metadata_json"] or "{}")
@@ -4109,6 +4134,10 @@ class Ledger:
             except json.JSONDecodeError:
                 excl = {}
             snap = meta.get("decision_snapshot") if isinstance(meta.get("decision_snapshot"), dict) else {}
+            if snap:
+                tasks_with_snapshot += 1
+            else:
+                tasks_without_snapshot += 1
             avail = snap.get("available_models") if isinstance(snap.get("available_models"), list) else cands
             rec_list = (
                 snap.get("recommended_models")
@@ -4150,18 +4179,22 @@ class Ledger:
                 continue
             if role is not None and c_role != role:
                 continue
-            if mid not in stats:
+            if target_ids is not None and mid not in target_ids:
                 continue
-            stats[mid]["called_count"] += 1
+            st = _ensure(mid)
+            st["called_count"] += 1
             if crow["o_status"] == "pass" and crow["o_vtype"] in ("deterministic", "human"):
                 pair = (tid, mid)
                 if pair not in verified_pairs:
                     verified_pairs.add(pair)
-                    stats[mid]["verified_pass_count"] += 1
+                    st["verified_pass_count"] += 1
 
         return {
             "models": stats,
             "synthetic_tasks_excluded": synthetic_excluded,
+            "tasks_total": len(valid_task_ids),
+            "tasks_with_snapshot": tasks_with_snapshot,
+            "tasks_without_snapshot": tasks_without_snapshot,
             "task_class": task_class,
             "role": role,
         }
@@ -4816,6 +4849,72 @@ class Ledger:
                 else:
                     skipped += 1
         return {"inserted": inserted, "skipped_duplicate": skipped}
+
+    def count_existing_telemetry_keys(self, event_keys: Sequence[str]) -> int:
+        """Read-only count of ``event_keys`` already stored in ``host_telemetry_events``."""
+        if not event_keys or not self.host_telemetry_table_exists():
+            return 0
+        unique_keys = list(dict.fromkeys(str(k) for k in event_keys if k))
+        if not unique_keys:
+            return 0
+        found = 0
+        chunk_size = 500
+        for i in range(0, len(unique_keys), chunk_size):
+            chunk = unique_keys[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            row = self._conn.execute(
+                f"SELECT COUNT(*) FROM host_telemetry_events WHERE event_key IN ({placeholders})",
+                tuple(chunk),
+            ).fetchone()
+            found += int(row[0]) if row else 0
+        return found
+
+    def list_unclosed_autonomy_decisions(self, limit: int = 20) -> Dict[str, Any]:
+        """Read-only summary of autonomy_decisions still at outcome='unverified'."""
+        exists = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='autonomy_decisions'"
+        ).fetchone()
+        if not exists:
+            return {"count": 0, "items": []}
+        total = int(
+            self._conn.execute(
+                "SELECT COUNT(*) FROM autonomy_decisions WHERE outcome = 'unverified'"
+            ).fetchone()[0]
+        )
+        rows = self._conn.execute(
+            "SELECT decision_id, task_id, autonomy_level, decision_type, created_at "
+            "FROM autonomy_decisions WHERE outcome = 'unverified' "
+            "ORDER BY created_at DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+        items = [
+            {
+                "decision_id": str(r["decision_id"]),
+                "task_id": r["task_id"],
+                "autonomy_level": str(r["autonomy_level"]),
+                "decision_type": str(r["decision_type"]),
+                "created_at": str(r["created_at"]),
+            }
+            for r in rows
+        ]
+        return {"count": total, "items": items}
+
+    def count_real_tasks_missing_snapshot(self) -> int:
+        """Read-only count of non-synthetic tasks lacking a persisted decision_snapshot."""
+        missing = 0
+        for row in self._conn.execute("SELECT metadata_json FROM tasks").fetchall():
+            try:
+                meta = json.loads(row["metadata_json"] or "{}")
+                if not isinstance(meta, dict):
+                    meta = {}
+            except json.JSONDecodeError:
+                meta = {}
+            if meta.get("is_synthetic") or meta.get("sample_kind") in SYNTHETIC_SAMPLE_KINDS:
+                continue
+            snap = meta.get("decision_snapshot")
+            if not (isinstance(snap, dict) and bool(snap)):
+                missing += 1
+        return missing
 
     def summarize_telemetry_status(self) -> Dict[str, Any]:
         """Read-only summary of imported host telemetry and thread linkage."""

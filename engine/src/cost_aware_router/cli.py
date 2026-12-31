@@ -13,7 +13,7 @@ import json
 import sys
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .autonomy import build_autonomy_stats, classify_autonomy_decision, decide_autonomy_for_task
 from .budget import BudgetError, evaluate_call_budget
@@ -1084,6 +1084,57 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_telemetry_lag_report(
+    parsed: Dict[str, Any],
+    *,
+    ledger_total_events: int,
+    pending_import_events: int,
+    unmatched_threads_count: int,
+) -> Tuple[Dict[str, int], List[str]]:
+    log_total_lines = int(parsed.get("total_lines", 0))
+    log_events_parsed = int(parsed.get("events_parsed", 0))
+    log_ignored_events = int(parsed.get("ignored_events", 0))
+    log_malformed_lines = int(parsed.get("malformed_lines", 0))
+    log_non_allowlisted_delta = max(0, log_total_lines - log_events_parsed)
+    ledger_total = int(ledger_total_events)
+    log_vs_ledger_lines_delta = log_total_lines - ledger_total
+    pending_import = max(0, int(pending_import_events))
+
+    telemetry_lag = {
+        "log_total_lines": log_total_lines,
+        "log_events_parsed": log_events_parsed,
+        "log_ignored_events": log_ignored_events,
+        "log_malformed_lines": log_malformed_lines,
+        "log_non_allowlisted_delta": log_non_allowlisted_delta,
+        "ledger_total_events": ledger_total,
+        "log_vs_ledger_lines_delta": log_vs_ledger_lines_delta,
+        "pending_import_events": pending_import,
+    }
+    warnings: List[str] = []
+    if pending_import > 0:
+        warnings.append(
+            f"{pending_import} parsed telemetry event(s) are pending import into the ledger; "
+            "run 'car telemetry import' to persist them."
+        )
+    if log_total_lines > 0 and log_events_parsed == 0:
+        warnings.append(
+            f"Telemetry log has {log_total_lines} line(s) but 0 allow-listed agent events were parsed "
+            f"({log_ignored_events} ignored, {log_malformed_lines} malformed)."
+        )
+    if log_vs_ledger_lines_delta > 0:
+        warnings.append(
+            f"Telemetry log has {log_total_lines} total lines vs {ledger_total} imported event(s) in ledger "
+            f"(delta={log_vs_ledger_lines_delta}; {log_ignored_events} non-allowlisted ignored, "
+            f"{log_malformed_lines} malformed)."
+        )
+    if int(unmatched_threads_count) > 0:
+        warnings.append(
+            f"{int(unmatched_threads_count)} telemetry thread(s) have no linked CAR task; "
+            "run 'car telemetry reconcile' to audit coverage."
+        )
+    return telemetry_lag, warnings
+
+
 def _execute_route_command(
     args: Any,
     policy: Dict[str, Any],
@@ -1150,6 +1201,16 @@ def _execute_route_command(
         )
     if args.compact:
         scheduler_info = decision.phase_plan.get("scheduler")
+        if isinstance(scheduler_info, dict) and scheduler_info.get("mode") is not None:
+            effective_scheduler_mode = scheduler_info.get("mode")
+        else:
+            configured_sched = str((route_policy.get("tunable") or {}).get("scheduler_mode", "shadow"))
+            if configured_sched == "off":
+                effective_scheduler_mode = "off"
+            elif configured_sched == "active" and decision.system_mode not in ("assist", "adaptive"):
+                effective_scheduler_mode = "shadow"
+            else:
+                effective_scheduler_mode = configured_sched
         out = {
             "task_id": decision.task_id,
             "execution_path": decision.execution_path,
@@ -1162,9 +1223,7 @@ def _execute_route_command(
             "reason": decision.reason,
             "requires_authorization": decision.requires_authorization,
             "budget_mode": decision.budget_plan.get("budget_mode", task.budget_mode),
-            "scheduler_mode": (
-                scheduler_info.get("mode") if isinstance(scheduler_info, dict) else None
-            ),
+            "scheduler_mode": effective_scheduler_mode,
         }
     else:
         out = decision.to_dict()
@@ -1668,6 +1727,27 @@ def main(argv: Optional[List[str]] = None) -> int:
                 parsed = parse_zed_telemetry_log(src_path)
             except FileNotFoundError as exc:
                 return _emit({"error": "FileNotFoundError", "message": str(exc)}, 2)
+            dry_summary = summarize_telemetry_rows(parsed["events"])
+            event_keys = list(dict.fromkeys(
+                str(ev["event_key"]) for ev in parsed["events"] if ev.get("event_key")
+            ))
+            if paths["db"].exists():
+                with Ledger(paths["db"], read_only=True) as ro_ledger:
+                    existing_count = ro_ledger.count_existing_telemetry_keys(event_keys)
+                    ro_status = ro_ledger.summarize_telemetry_status()
+                ledger_total_events = int(ro_status.get("total_events", 0))
+                pending_import_events = max(0, len(event_keys) - existing_count)
+                unmatched_threads_count = int(ro_status.get("unmatched_threads_count", 0))
+            else:
+                ledger_total_events = 0
+                pending_import_events = len(event_keys)
+                unmatched_threads_count = int(dry_summary.get("unmatched_threads_count", 0))
+            telemetry_lag, lag_warnings = _build_telemetry_lag_report(
+                parsed,
+                ledger_total_events=ledger_total_events,
+                pending_import_events=pending_import_events,
+                unmatched_threads_count=unmatched_threads_count,
+            )
             return _emit({
                 "dry_run": True,
                 "source_path": parsed["source_path"],
@@ -1676,7 +1756,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "events_parsed": parsed["events_parsed"],
                 "ignored_events": parsed["ignored_events"],
                 "malformed_lines": parsed["malformed_lines"],
-                "summary": summarize_telemetry_rows(parsed["events"]),
+                "telemetry_lag": telemetry_lag,
+                "warnings": lag_warnings,
+                "summary": dry_summary,
             })
 
         if args.command == "intelligence" and args.intelligence_cmd == "status":
@@ -2746,6 +2828,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 except FileNotFoundError as exc:
                     return _emit({"error": "FileNotFoundError", "message": str(exc)}, 2)
                 imp = ledger.import_telemetry_events(parsed["events"])
+                tel_summary = ledger.summarize_telemetry_status()
+                telemetry_lag, lag_warnings = _build_telemetry_lag_report(
+                    parsed,
+                    ledger_total_events=int(tel_summary.get("total_events", 0)),
+                    pending_import_events=0,
+                    unmatched_threads_count=int(tel_summary.get("unmatched_threads_count", 0)),
+                )
                 return _emit({
                     "dry_run": False,
                     "source_path": parsed["source_path"],
@@ -2755,7 +2844,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "ignored_events": parsed["ignored_events"],
                     "malformed_lines": parsed["malformed_lines"],
                     **imp,
-                    "summary": ledger.summarize_telemetry_status(),
+                    "telemetry_lag": telemetry_lag,
+                    "warnings": lag_warnings,
+                    "summary": tel_summary,
                 })
 
             if args.command == "telemetry" and args.telemetry_cmd == "reconcile":

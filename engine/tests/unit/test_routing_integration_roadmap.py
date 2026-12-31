@@ -864,6 +864,277 @@ class TestRoutingIntegrationRoadmap(unittest.TestCase):
                 self.assertEqual((out.get("budget_plan") or {}).get("budget_mode"), valid_mode)
                 self.assertEqual(out.get("selected_models"), [model_id])
 
+    def test_p0_p1_p2_observability_and_compact_scheduler_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            db_path = data_dir / "ledger.sqlite3"
+            rc_init, _ = _run_cli(["--data-dir", str(data_dir), "init"])
+            self.assertEqual(rc_init, 0)
+
+            m1 = "vendor/exec-a"
+            m2 = "vendor/exec-b"
+            pol = _base_policy(
+                system_mode="assist",
+                scheduler_mode="shadow",
+                models={m1: _price(1.0, 2.0), m2: _price(2.0, 4.0)},
+            )
+            with Ledger(db_path) as lg:
+                lg.save_policy_version(pol["version"], None, "active", pol, "observability test policy")
+            (data_dir / "policies" / "active.json").write_text(json.dumps(pol, indent=2), encoding="utf-8")
+
+            # P0-1: sample record WITHOUT prior `route --record` flags bypassed_route=True + warning.
+            sample_bypass = json.dumps({
+                "task": {
+                    "task_id": "bypass-task-1",
+                    "task_class": "parallel_modules",
+                    "summary": "bypassed route test",
+                    "risk_level": "medium",
+                    "reversible": True,
+                },
+                "attempts": [
+                    {
+                        "call_id": "call-bypass-1",
+                        "role": "executor",
+                        "model_id": m1,
+                        "status": "completed",
+                        "verification_status": "verified_pass",
+                        "quality_score": 1.0,
+                    }
+                ],
+                "outcome": {"status": "pass", "verification_type": "deterministic", "final_quality_score": 1.0},
+            })
+            rc_s1, out_s1 = _run_cli(["--data-dir", str(data_dir), "sample", "record", "--input", sample_bypass])
+            self.assertEqual(rc_s1, 0, out_s1)
+            self.assertTrue(out_s1["bypassed_route"])
+            self.assertTrue(out_s1.get("warnings"))
+            self.assertIn("decision_snapshot", out_s1["warnings"][0])
+
+            # Also insert a synthetic task without snapshot; it must NOT pollute funnel or recover counts.
+            with Ledger(db_path) as lg:
+                lg.record_sample(
+                    task={
+                        "task_id": "synth-task-1",
+                        "task_class": "parallel_modules",
+                        "summary": "synthetic",
+                        "is_synthetic": True,
+                    },
+                    attempts=[
+                        {
+                            "call_id": "call-synth-1",
+                            "role": "executor",
+                            "model_id": m2,
+                            "status": "completed",
+                            "verification_status": "verified_pass",
+                        }
+                    ],
+                    outcome={"status": "pass", "verification_type": "deterministic"},
+                )
+
+            # P0-2: models --funnel fallback surfaces historical real calls even without decision_snapshot.
+            rc_f1, out_f1 = _run_cli([
+                "--data-dir", str(data_dir),
+                "models", "--funnel",
+                "--task-class", "parallel_modules",
+                "--role", "executor",
+            ])
+            self.assertEqual(rc_f1, 0, out_f1)
+            self.assertEqual(out_f1["tasks_total"], 1)
+            self.assertEqual(out_f1["tasks_with_snapshot"], 0)
+            self.assertEqual(out_f1["tasks_without_snapshot"], 1)
+            self.assertIn(m1, out_f1["models"])
+            self.assertNotIn(m2, out_f1["models"])
+            self.assertEqual(out_f1["models"][m1]["called_count"], 1)
+            self.assertEqual(out_f1["models"][m1]["verified_pass_count"], 1)
+
+            rc_f_filt, out_f_filt = _run_cli([
+                "--data-dir", str(data_dir),
+                "models", "--funnel",
+                "--task-class", "parallel_modules",
+                "--role", "executor",
+                "--models", m2,
+            ])
+            self.assertEqual(rc_f_filt, 0, out_f_filt)
+            self.assertNotIn(m1, out_f_filt["models"])
+
+            # P0-1 (control): sample record WITH prior `route --record` sets bypassed_route=False and no warnings.
+            routed_task = json.dumps({
+                "task_id": "routed-task-1",
+                "task_class": "research",
+                "summary": "properly routed",
+                "risk_level": "low",
+                "reversible": True,
+            })
+            rc_r, out_r = _run_cli([
+                "--data-dir", str(data_dir),
+                "route", "--record", "--compact",
+                "--input", routed_task,
+                "--models", f"{m1},{m2}",
+            ])
+            self.assertEqual(rc_r, 0, out_r)
+            self.assertEqual(out_r["scheduler_mode"], "shadow")
+
+            sample_routed = json.dumps({
+                "task": {
+                    "task_id": "routed-task-1",
+                    "task_class": "research",
+                    "summary": "properly routed",
+                    "risk_level": "low",
+                    "reversible": True,
+                },
+                "attempts": [
+                    {
+                        "call_id": "call-routed-1",
+                        "role": "researcher",
+                        "model_id": m1,
+                        "status": "completed",
+                        "verification_status": "verified_pass",
+                    }
+                ],
+                "outcome": {"status": "pass", "verification_type": "deterministic", "final_quality_score": 1.0},
+            })
+            rc_s2, out_s2 = _run_cli(["--data-dir", str(data_dir), "sample", "record", "--input", sample_routed])
+            self.assertEqual(rc_s2, 0, out_s2)
+            self.assertFalse(out_s2["bypassed_route"])
+            self.assertEqual(out_s2["warnings"], [])
+
+            # P1-3: car recover surfaces unclosed autonomy_decisions & real tasks missing snapshot without recovery_required=True.
+            auto_in = json.dumps({
+                "decision_id": "auto-unclosed-1",
+                "task_id": "bypass-task-1",
+                "decision_type": "technical_choice",
+                "autonomy_level": "A2",
+                "decision_source": "independent_review",
+                "outcome": "unverified",
+            })
+            rc_a, out_a = _run_cli(["--data-dir", str(data_dir), "autonomy", "record", "--input", auto_in])
+            self.assertEqual(rc_a, 0, out_a)
+
+            rc_rec, out_rec = _run_cli(["--data-dir", str(data_dir), "recover"])
+            self.assertEqual(rc_rec, 0, out_rec)
+            self.assertFalse(out_rec["recovery_required"], out_rec)
+            self.assertEqual(out_rec["unclosed_autonomy_decisions_count"], 1)
+            self.assertEqual(out_rec["unclosed_autonomy_decisions"][0]["decision_id"], "auto-unclosed-1")
+            self.assertEqual(out_rec["real_tasks_missing_snapshot_count"], 1)
+            recs_joined = "\n".join(out_rec["recommendations"])
+            self.assertIn("autonomy decision(s) remain unverified", recs_joined)
+            self.assertIn("lack a persisted decision_snapshot", recs_joined)
+
+            # P1-4: telemetry import --dry-run (uninitialized + initialized) and real import lag metrics.
+            tel_log = Path(tmp) / "telemetry.log"
+            tel_lines = [
+                json.dumps({
+                    "installation_id": "inst-1",
+                    "metrics_id": "met-1",
+                    "event_type": "Editor Event",
+                    "event_properties": {"action": "ignored"},
+                }),
+                "not valid json line",
+                json.dumps({
+                    "installation_id": "inst-1",
+                    "metrics_id": "met-1",
+                    "event_type": "Agent Thread Completion",
+                    "event_properties": {
+                        "thread_id": "th-lag-1",
+                        "prompt_id": "p-1",
+                        "model": m1,
+                        "model_provider": "vendor",
+                    },
+                }),
+                json.dumps({
+                    "installation_id": "inst-1",
+                    "metrics_id": "met-1",
+                    "event_type": "Agent Thread Completion Usage Updated",
+                    "event_properties": {
+                        "thread_id": "th-lag-1",
+                        "prompt_id": "p-1",
+                        "model": m1,
+                        "input_tokens": 500,
+                        "output_tokens": 120,
+                    },
+                }),
+            ]
+            tel_log.write_text("\n".join(tel_lines) + "\n", encoding="utf-8")
+
+            fresh_dir = Path(tmp) / "fresh_no_db"
+            rc_td0, out_td0 = _run_cli([
+                "--data-dir", str(fresh_dir),
+                "telemetry", "import", "--source", str(tel_log), "--dry-run",
+            ])
+            self.assertEqual(rc_td0, 0, out_td0)
+            self.assertFalse((fresh_dir / "ledger.sqlite3").exists(), "dry-run must not create DB")
+            lag0 = out_td0["telemetry_lag"]
+            self.assertEqual(lag0["log_total_lines"], 4)
+            self.assertEqual(lag0["log_events_parsed"], 2)
+            self.assertEqual(lag0["log_ignored_events"], 1)
+            self.assertEqual(lag0["log_malformed_lines"], 1)
+            self.assertEqual(lag0["log_non_allowlisted_delta"], 2)
+            self.assertEqual(lag0["ledger_total_events"], 0)
+            self.assertEqual(lag0["log_vs_ledger_lines_delta"], 4)
+            self.assertEqual(lag0["pending_import_events"], 2)
+            self.assertTrue(any("pending import" in w for w in out_td0["warnings"]))
+
+            rc_td1, out_td1 = _run_cli([
+                "--data-dir", str(data_dir),
+                "telemetry", "import", "--source", str(tel_log), "--dry-run",
+            ])
+            self.assertEqual(rc_td1, 0, out_td1)
+            self.assertEqual(out_td1["telemetry_lag"]["pending_import_events"], 2)
+            self.assertEqual(out_td1["telemetry_lag"]["ledger_total_events"], 0)
+
+            rc_ti, out_ti = _run_cli([
+                "--data-dir", str(data_dir),
+                "telemetry", "import", "--source", str(tel_log),
+            ])
+            self.assertEqual(rc_ti, 0, out_ti)
+            self.assertEqual(out_ti["telemetry_lag"]["pending_import_events"], 0)
+            self.assertEqual(out_ti["telemetry_lag"]["ledger_total_events"], 2)
+            self.assertEqual(out_ti["telemetry_lag"]["log_vs_ledger_lines_delta"], 2)
+            self.assertFalse(any("pending import" in w for w in out_ti["warnings"]))
+            self.assertTrue(any("delta=2" in w for w in out_ti["warnings"]))
+
+            rc_td2, out_td2 = _run_cli([
+                "--data-dir", str(data_dir),
+                "telemetry", "import", "--source", str(tel_log), "--dry-run",
+            ])
+            self.assertEqual(rc_td2, 0, out_td2)
+            self.assertEqual(out_td2["telemetry_lag"]["pending_import_events"], 0)
+            self.assertEqual(out_td2["telemetry_lag"]["ledger_total_events"], 2)
+
+            # P2-5: route --compact reports effective scheduler_mode (never None) across modes.
+            mode_cases = [
+                ("assist", "shadow", "shadow"),
+                ("assist", "active", "active"),
+                ("observe", "active", "shadow"),
+                ("assist", "off", "off"),
+            ]
+            for idx, (sys_mode, cfg_sched, expected_sched) in enumerate(mode_cases):
+                p_case = _base_policy(
+                    system_mode=sys_mode,
+                    scheduler_mode=cfg_sched,
+                    models={m1: _price(1.0, 2.0)},
+                )
+                p_case["version"] = f"v-compact-sched-{idx}"
+                with Ledger(db_path) as lg:
+                    lg.save_policy_version(p_case["version"], None, "active", p_case, "compact sched test")
+                t_case = json.dumps({
+                    "task_id": f"compact-sched-{idx}",
+                    "task_class": "research",
+                    "risk_level": "low",
+                    "reversible": True,
+                })
+                rc_c, out_c = _run_cli([
+                    "--data-dir", str(data_dir),
+                    "route", "--compact",
+                    "--input", t_case,
+                    "--models", m1,
+                ])
+                self.assertEqual(rc_c, 0, out_c)
+                self.assertEqual(
+                    out_c["scheduler_mode"],
+                    expected_sched,
+                    f"({sys_mode}, {cfg_sched}) -> {out_c}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

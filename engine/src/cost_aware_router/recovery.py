@@ -316,6 +316,9 @@ def _inspect_snapshot(
     stale_pending = [item for item in pending_samples if item.get("stale")]
     tel_summary = ledger.summarize_telemetry_status()
     unmatched_tel_threads = int(tel_summary.get("unmatched_threads_count", 0))
+    unclosed_autonomy = ledger.list_unclosed_autonomy_decisions()
+    unclosed_autonomy_count = int(unclosed_autonomy.get("count", 0))
+    missing_snapshot_count = ledger.count_real_tasks_missing_snapshot()
 
     recommendations: List[str] = []
     if not ok:
@@ -453,6 +456,16 @@ def _inspect_snapshot(
         recommendations.append(
             f"{unmatched_tel_threads} imported host telemetry thread(s) have no linked CAR task; run 'car telemetry reconcile' to audit coverage."
         )
+    if unclosed_autonomy_count > 0:
+        recommendations.append(
+            f"{unclosed_autonomy_count} autonomy decision(s) remain unverified; close them with "
+            "'car autonomy record --input ...' using the same decision_id."
+        )
+    if missing_snapshot_count > 0:
+        recommendations.append(
+            f"{missing_snapshot_count} real task(s) lack a persisted decision_snapshot; run 'car route --record' "
+            "before dispatching multi-agent batches."
+        )
 
     # A run's aggregate status can mask other item states. Never include payloads or results.
     placeholders = ', '.join('?' for _ in _EXPERIMENT_ACTIONS)
@@ -504,6 +517,9 @@ def _inspect_snapshot(
         "stale_pending_sample_count": len(stale_pending),
         "pending_samples": pending_samples,
         "unmatched_telemetry_threads_count": unmatched_tel_threads,
+        "unclosed_autonomy_decisions_count": unclosed_autonomy_count,
+        "unclosed_autonomy_decisions": unclosed_autonomy.get("items", []),
+        "real_tasks_missing_snapshot_count": missing_snapshot_count,
         "held_reservation_count": len(held),
         "held_reservations": held,
         "orphaned_count": orphaned_count,
