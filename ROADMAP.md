@@ -170,7 +170,7 @@
 
 - [x] 修正 LiveBench `xhigh-effort` 重复匹配，核实官方分类权重、测评版本和 `--all-models` 匹配数口径；未知算法不宣称严格复现（引擎离线已验）。
 - [x] 基准验证模型画像及初始化是否重复扫描；仅优化已测得的热点。同步 README、Skill、角色说明和评估用例中的记录规则（`_model_kind_map` 单次缓存；`README.md`、`SKILL.md`、`references/routing-strategies.md`、`references/cost-and-budget.md`、`references/zed-runtime.md`、`evaluations/routing-cases.md` R43–R48、`evaluations/evaluation-metrics.md` 已同步；`agents/*.md` 核查无冲突规则故未改）。
-- [ ] 完成下方行为矩阵、全量单测、隔离副本回放和真实 Zed 新会话验收。核对仓库版与待部署版本；发布与正式策略切换分别授权（**引擎单测、回归与仓库↔部署文件比对已完成；Zed 真实新会话验收与正式策略切换未做，故保持 `[ ]`**）。
+- [ ] 完成下方行为矩阵、全量单测、隔离副本回放和真实 Zed 新会话验收。核对仓库版与待部署版本；发布与正式策略切换分别授权（**引擎单测、回归、隔离副本回放、引擎/CLI 行为矩阵与仓库↔部署比对已完成；Zed 真实新会话验收与正式策略切换未做，故保持 `[ ]`**）。
 
 **验收：** 所有旧路径都有明确消费者或已退役（引擎离线已验）；公开 CLI 兼容（离线已验）；真实对话证据未采集，正式策略未切换。
 
@@ -214,6 +214,31 @@
   - `models recommend`（research / researcher / 11 候选）：`requires_live_models=True`、`excluded_count=0`，顺序为 ① `非线/deepseek-v4.1-flash-1214` ② `非线/kimi-k3.2-flash` ③ `非线/minimax-m4` ④ `nonelinear/glm-5.4` ⑤ `nonelinear/qwen4-max` ⑥ `非线/gemini-helium` ⑦ `非线/grok-4.7` ⑧ `nonelinear/kimi-k3.1-pro` ⑨ `非线/gemini-4-neon` ⑩ `nonelinear/claude-fable-5.2` ⑪ `nonelinear/gpt-6.3-astra`（Gemini/Grok 正常参与排序且未被排除）。
   - `route --compact`（research / low / reversible / D0）：`execution_path="L2"`、`execution_allowed=true`、`deliberation_level="D0"`、`roles=["researcher"]`、`selected_models=["非线/deepseek-v4.1-flash-1214"]`、`excluded_models={}`。
 - 本任务 pending sample 关闭结果：按既定顺序在本提交推送并完成样本前 SHA-256 核验之后执行关闭（唯一授权的正式库写入，目标 `task_id=car-roadmap-p0-p2-impl`，不触碰 `b15-v2.0-6`），关闭结果在最终任务汇报中给出。
+
+### 隔离副本回放、行为矩阵验收与 strict 预算参考价绕过修复（2026-12-31）
+
+- **正式库只读审计快照**（`ledger.sqlite3` SHA-256 全程保持 `a660de3794a63206db2a0f6a724ef1099d8d5512f8641796ad3442effab358db`，未写入）：
+  - `tasks=17`、`calls=43`（`completed=42`、`failed=1`、`with_in_tok=0`、`with_cost=0`）、`outcomes=17`（`pass/deterministic=14`、`partial/deterministic=3`）、`attributions=41`、`host_telemetry_events=977`、`model_benchmark_records=0`、`autonomy_decisions=0`、`experiences=8`、`checkpoints=2`、`policy_versions=7`（当前激活 `v7-autonomy-autonomous-20261230`，有效模式 `observe + shadow`）。
+  - `model_price_versions=22`（`channel` active=10，全部 `source_name='policy_active'`、`is_locked=1`、`expires_at=None`；`reference` active=12）、`model_registry=23`（`local=12`、`reference_only=11`）。`sample_kind`：`('unset', False)=14`、`('real', False)=3`。
+  - `非线/kimi-k3.2-flash` 无渠道/策略价，仅有 OpenRouter 参考价（`moonshotai/kimi-k3.2-flash`，`0.3/1.2`，`price_origin='reference'`）。
+- **隔离 WAL 副本回放**（同时复制 `.sqlite3`/`.sqlite3-wal`/`.sqlite3-shm`，`paid_calls_made=0`，`tasks=17`，`snapshot_count=0`，`legacy_partial_count=17`）：
+  - `observe+shadow` vs `assist+shadow`：`historical_replay` 差异 `0`（`0.0%`）；`current_policy_replay` 差异 `2`（`11.76%`：`car-roadmap-p0-p2-impl`、`b14-v2.0-5`）。
+  - `observe+shadow` vs `assist+active`：`current_policy_replay` 差异 `3`（`17.65%`：含上述 2 项及 `real-dispatch-20261230-01`）。
+- **行为矩阵 CLI 验证**（隔离 WAL 副本）：
+  - `S1` 简单事实核查 `L0/D0/[]`，两项独立调研 `L3/D0`（`deepseek-v4.1-flash-1214`、`minimax-m4`）；`S2` D0 核查 `L1/D0/[]`，高影响审议 `L3/D2`（`reviewer`/`critic`，`gemini-helium`、`kimi-k3.1-pro`）。
+  - `S3` 提及基线不变；`S4` 经济模式与显式排除生效（`explicit_model_constraint_excluded`）；`S5` 显式指定 `grok-4.7` 精确派发，不可用指定退出码 `2` 且不静默替换。
+  - `S6` strict 无预算或无 token 上界退出码 `2` 阻断；`S8`/`S8b` 共享构建目录与写读冲突均输出 `parallel_safe=False` 并拆入串行批次。
+  - `models --funnel`（`synthetic_tasks_excluded=0`）：因历史 17 任务均无 `decision_snapshot`，11 模型 `recommended_count` 均为 `0`；调用/验证通过次数正常可见（`glm-5.4` 8/4、`kimi-k3.1-pro` 9/5、`qwen4-max` 9/4、`minimax-m4` 4/3、`gpt-6.3-astra` 2/2、`claude-fable-5.2` 2/2、`deepseek-v4.1-flash-1214` 2/2、`grok-4.7` 1/1、`kimi-k3.2-flash` 1/1、`gemini-helium` 1/0、`gemini-4-neon` 1/0）。
+- **发现并修复真实缺陷（`cli.py` strict 预算参考价绕过）**：
+  - 根因：`cli.py::_execute_route_command` 曾重复预注入缺失策略价的模型到 `route_policy["pricing"]["models"]` 且未携带 `price_origin`/`is_stale`；随后 `routing.py::merge_policy_only_pricing()` 跳过已有键，`has_trusted_strict_price()` 将缺失 `price_origin` 默认视为 `"policy"`，导致仅含参考价的模型（如 `非线/kimi-k3.2-flash`）绕过 `budget_mode="strict"`。
+  - 修复：移除 `cli.py::_execute_route_command` 中的重复预注入，统一交由 `route_task()` → `merge_policy_only_pricing()` 处理；保留 `intel_injected` 告警与输出字段。
+  - 验证：新增回归测试 `tests/unit/test_routing_integration_roadmap.py::TestRoutingIntegrationRoadmap::test_cli_strict_budget_excludes_reference_only_price`（验证参考价模型在 strict + token bounds 下被排除为 `no_trusted_price_for_strict_budget` 且混合候选仅选中可信策略价模型）；隔离 WAL 副本实测 `ref+unpriced` 退出码 `2` 阻断、`all-11` 排除 `非线/kimi-k3.2-flash`。
+  - 仓库全量测试：`unit` `Ran 302 tests in 6.137s OK`，`regression` `Ran 36 tests in 0.054s OK`。
+  - 回退方式：revert 本次 `cli.py` 修复提交（不涉及账本 schema 或正式策略改动）。
+- **仍需用户或新 Zed 会话完成的事项**（不勾选）：
+  - 真实 Zed 新会话验收（R43–R48 及矩阵标注 `Zed` 的条目：同批并行 `spawn_agent`、无空转轮询、`session_id` 复用、压缩恢复、推荐与实调偏离核对）。
+  - 正式策略晋级决策（`observe+shadow` → `assist+shadow` → `assist+active` → `adaptive+active`）：需用户显式授权及前置证据门槛（当前 `decision_snapshot=0`、`model_benchmark_records=0`、含 token/费用调用为 `0`）。
+  - 可选：为 `非线/kimi-k3.2-flash` 补录渠道价、按需显式执行 `--online` 基准刷新，以及后续真实会话持续采集 token/费用数据。
 
 ## 4. 模式晋级与回退
 

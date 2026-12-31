@@ -1097,35 +1097,13 @@ def _execute_route_command(
         and store_route is not None
         and store_route.tables_status().get("model_price_versions")
     ):
-        route_policy = {
-            **policy,
-            "pricing": {
-                **(policy.get("pricing") or {}),
-                "models": dict(policy_price_models),
-            },
-        }
         for m in missing_policy_price:
             resolved = store_route.resolve_effective_price(m, policy=policy)
             eff_rec = resolved.get("effective")
             if not isinstance(eff_rec, dict):
                 continue
-            in_r = eff_rec.get("input_per_1m_usd")
-            out_r = eff_rec.get("output_per_1m_usd")
-            if in_r is None or out_r is None:
+            if eff_rec.get("input_per_1m_usd") is None or eff_rec.get("output_per_1m_usd") is None:
                 continue
-            entry: Dict[str, Any] = {
-                "input_per_1m_usd": in_r,
-                "output_per_1m_usd": out_r,
-                "source": f"model_intelligence_{resolved.get('effective_track')}",
-            }
-            for opt_k in (
-                "cache_read_per_1m_usd",
-                "cache_write_per_1m_usd",
-                "reasoning_per_1m_usd",
-            ):
-                if eff_rec.get(opt_k) is not None:
-                    entry[opt_k] = eff_rec[opt_k]
-            route_policy["pricing"]["models"][m] = entry
             intel_injected[m] = str(resolved.get("effective_track"))
     include_scheduler = bool(args.explain or args.record)
     decision = route_task(

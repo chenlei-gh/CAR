@@ -729,6 +729,83 @@ class TestRoutingIntegrationRoadmap(unittest.TestCase):
         bad_pol["tunable"]["cold_start_exploration_max_extra_usd"] = -1
         self.assertTrue(validate_policy(bad_pol))
 
+    def test_cli_strict_budget_excludes_reference_only_price(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            db_path = data_dir / "ledger.sqlite3"
+            rc_init, _ = _run_cli(["--data-dir", str(data_dir), "init"])
+            self.assertEqual(rc_init, 0)
+
+            priced_model = "vendor/trusted-priced"
+            ref_model = "vendor/ref-only"
+            unpriced_model = "vendor/unpriced"
+            pol = _base_policy(
+                system_mode="observe",
+                scheduler_mode="shadow",
+                models={priced_model: _price(1.0, 2.0)},
+            )
+            with Ledger(db_path) as lg:
+                lg.save_policy_version(pol["version"], None, "active", pol, "strict ref price test")
+                st = lg.intelligence()
+                st.register_model(ref_model, discovered_from="manual", model_kind="local")
+                st.register_model(priced_model, discovered_from="manual", model_kind="local")
+                st.register_model(unpriced_model, discovered_from="manual", model_kind="local")
+                st.record_price_version(
+                    model_id=ref_model,
+                    track="reference",
+                    source_priority="P4",
+                    source_name="openrouter",
+                    input_per_1m_usd=0.3,
+                    output_per_1m_usd=1.2,
+                )
+
+            before_sha = _sha256(db_path)
+            task_blocked = json.dumps({
+                "task_id": "strict-ref-block",
+                "task_class": "research",
+                "risk_level": "low",
+                "reversible": True,
+                "budget_mode": "strict",
+                "task_budget_usd": 1.0,
+                "max_input_tokens_per_call": 16000,
+                "max_output_tokens_per_call": 4000,
+            })
+            rc_b, out_b = _run_cli([
+                "--data-dir", str(data_dir),
+                "route",
+                "--input", task_blocked,
+                "--models", f"{ref_model},{unpriced_model}",
+            ])
+            self.assertEqual(rc_b, 2, out_b)
+            self.assertFalse(out_b["execution_allowed"])
+            self.assertEqual(out_b["selected_models"], [])
+            self.assertEqual(out_b["excluded_models"].get(ref_model), "no_trusted_price_for_strict_budget")
+            self.assertEqual(out_b["excluded_models"].get(unpriced_model), "no_trusted_price_for_strict_budget")
+            self.assertEqual(out_b["intelligence_pricing_injected"].get(ref_model), "reference")
+
+            task_mixed = json.dumps({
+                "task_id": "strict-ref-mixed",
+                "task_class": "research",
+                "risk_level": "low",
+                "reversible": True,
+                "budget_mode": "strict",
+                "task_budget_usd": 1.0,
+                "max_input_tokens_per_call": 16000,
+                "max_output_tokens_per_call": 4000,
+            })
+            rc_m, out_m = _run_cli([
+                "--data-dir", str(data_dir),
+                "route",
+                "--input", task_mixed,
+                "--models", f"{priced_model},{ref_model}",
+            ])
+            self.assertEqual(rc_m, 0, out_m)
+            self.assertTrue(out_m["execution_allowed"])
+            self.assertEqual(out_m["selected_models"], [priced_model])
+            self.assertEqual(out_m["excluded_models"].get(ref_model), "no_trusted_price_for_strict_budget")
+            self.assertEqual(out_m["intelligence_pricing_injected"].get(ref_model), "reference")
+            self.assertEqual(_sha256(db_path), before_sha, "read-only route must not mutate ledger")
+
 
 if __name__ == "__main__":
     unittest.main()
